@@ -70,6 +70,34 @@ struct TrafficRate {
     }
 }
 
+enum DiagnosticTool: String, CaseIterable, Identifiable {
+    case ping = "Ping"
+    case traceroute = "Traceroute"
+    case dns = "DNS Lookup"
+    var id: Self { self }
+
+    var command: String {
+        switch self {
+        case .ping: "ping"
+        case .traceroute: "traceroute"
+        case .dns: "nslookup"
+        }
+    }
+
+    func arguments(host: String) -> [String] {
+        switch self {
+        case .ping: ["-4", "-c", "5", "-W", "1", host]
+        case .traceroute: ["-4", "-q", "1", "-w", "1", "-n", "-m", "20", host]
+        case .dns: [host]
+        }
+    }
+}
+
+struct DiagnosticResult {
+    let output: String
+    let exitCode: Int
+}
+
 struct WirelessStatus {
     let radios: [WirelessRadio]
     let configurationError: String?
@@ -324,6 +352,21 @@ struct RPCClient {
         let result = try await call(token: "00000000000000000000000000000000", object: "session", method: "login", arguments: ["username": username, "password": password])
         guard let token = result["ubus_rpc_session"] as? String else { throw RPCError.invalidResponse }
         return token
+    }
+
+    func runDiagnostic(token: String, tool: DiagnosticTool, host: String) async throws -> DiagnosticResult {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:-")
+        guard !host.isEmpty, host.utf8.count <= 253, !host.hasPrefix("-"),
+              host.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw RPCError.server("Enter a valid hostname or IP address.")
+        }
+        let result = try await call(token: token, object: "file", method: "exec", arguments: [
+            "command": tool.command, "params": tool.arguments(host: host)
+        ])
+        guard let code = result["code"] as? Int else { throw RPCError.invalidResponse }
+        let output = [result["stdout"] as? String, result["stderr"] as? String]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        return DiagnosticResult(output: output, exitCode: code)
     }
 
     func overview(token: String) async throws -> RouterOverview {

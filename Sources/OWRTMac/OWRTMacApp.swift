@@ -13,6 +13,7 @@ private enum RouterSection: String, CaseIterable, Identifiable {
     case interfaces = "Interfaces"
     case leases = "DHCP Leases"
     case wireless = "Wireless"
+    case diagnostics = "Diagnostics"
     case networkApps = "Network Apps"
     case firewall = "Firewall"
     case settings = "General Settings"
@@ -34,6 +35,7 @@ private enum RouterSection: String, CaseIterable, Identifiable {
         case .interfaces: "network"
         case .leases: "person.2"
         case .wireless: "wifi"
+        case .diagnostics: "stethoscope"
         case .networkApps: "square.stack.3d.up"
         case .firewall: "shield.lefthalf.filled"
         case .settings: "gearshape"
@@ -190,6 +192,8 @@ struct ContentView: View {
                                 RebootView(client: client, token: token, hasPendingChange: pendingDeadline != nil)
                             } else if section == .firewall, let client, let token {
                                 FirewallView(client: client, token: token, deadline: $pendingDeadline)
+                            } else if section == .diagnostics, let client, let token {
+                                DiagnosticsView(client: client, token: token)
                             } else if section == .wireless, let client, let token {
                                 WirelessView(client: client, token: token, deadline: $pendingDeadline)
                             } else if section == .packages, let client, let token {
@@ -389,6 +393,7 @@ struct ContentView: View {
                     Section("Network") {
                         Label(RouterSection.interfaces.rawValue, systemImage: RouterSection.interfaces.symbol).tag(RouterSection.interfaces)
                         Label(RouterSection.wireless.rawValue, systemImage: RouterSection.wireless.symbol).tag(RouterSection.wireless)
+                        Label(RouterSection.diagnostics.rawValue, systemImage: RouterSection.diagnostics.symbol).tag(RouterSection.diagnostics)
                         Label(RouterSection.firewall.rawValue, systemImage: RouterSection.firewall.symbol).tag(RouterSection.firewall)
                         Label(RouterSection.networkApps.rawValue, systemImage: RouterSection.networkApps.symbol).tag(RouterSection.networkApps)
                         Label(RouterSection.leases.rawValue, systemImage: RouterSection.leases.symbol).tag(RouterSection.leases)
