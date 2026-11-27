@@ -32,6 +32,8 @@ struct DiagnosticsView: View {
                             .keyboardShortcut(.defaultAction)
                             .disabled(running || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    Text("IPv6 tools require ping6 or traceroute6 on the router.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }.padding(4)
             }
 

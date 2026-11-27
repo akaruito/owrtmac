@@ -71,15 +71,19 @@ struct TrafficRate {
 }
 
 enum DiagnosticTool: String, CaseIterable, Identifiable {
-    case ping = "Ping"
-    case traceroute = "Traceroute"
+    case ping = "IPv4 Ping"
+    case ping6 = "IPv6 Ping"
+    case traceroute = "IPv4 Traceroute"
+    case traceroute6 = "IPv6 Traceroute"
     case dns = "DNS Lookup"
     var id: Self { self }
 
     var command: String {
         switch self {
         case .ping: "ping"
+        case .ping6: "ping6"
         case .traceroute: "traceroute"
+        case .traceroute6: "traceroute6"
         case .dns: "nslookup"
         }
     }
@@ -87,7 +91,9 @@ enum DiagnosticTool: String, CaseIterable, Identifiable {
     func arguments(host: String) -> [String] {
         switch self {
         case .ping: ["-4", "-c", "5", "-W", "1", host]
+        case .ping6: ["-6", "-c", "5", host]
         case .traceroute: ["-4", "-q", "1", "-w", "1", "-n", "-m", "20", host]
+        case .traceroute6: ["-q", "1", "-w", "2", "-n", host]
         case .dns: [host]
         }
     }
@@ -96,6 +102,23 @@ enum DiagnosticTool: String, CaseIterable, Identifiable {
 struct DiagnosticResult {
     let output: String
     let exitCode: Int
+}
+
+enum SSHBinding: Equatable {
+    case all
+    case addresses(String)
+    case direct(String)
+}
+
+struct SSHInstance: Identifiable, Equatable {
+    let id: String
+    let enabled: Bool
+    let port: String
+    let passwordAuth: Bool
+    let rootPasswordAuth: Bool
+    let gatewayPorts: Bool
+    let binding: SSHBinding
+    let revision: String
 }
 
 struct WirelessStatus {
@@ -135,32 +158,6 @@ struct RouterTimeZone: Identifiable {
     var id: String { name }
 }
 
-struct AdblockStatus: Decodable {
-    let status: String?
-    let version: String?
-    let blockedDomains: String?
-    let activeFeeds: [String]?
-    let dnsBackend: String?
-    let lastRun: String?
-
-    enum CodingKeys: String, CodingKey {
-        case status = "adblock_status", version = "adblock_version", blockedDomains = "blocked_domains"
-        case activeFeeds = "active_feeds", dnsBackend = "dns_backend", lastRun = "last_run"
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        status = try container.decodeIfPresent(String.self, forKey: .status)
-        version = try container.decodeIfPresent(String.self, forKey: .version)
-        if let text = try? container.decode(String.self, forKey: .blockedDomains) { blockedDomains = text }
-        else if let count = try? container.decode(Int.self, forKey: .blockedDomains) { blockedDomains = String(count) }
-        else { blockedDomains = nil }
-        activeFeeds = try container.decodeIfPresent([String].self, forKey: .activeFeeds)
-        dnsBackend = try container.decodeIfPresent(String.self, forKey: .dnsBackend)
-        lastRun = try container.decodeIfPresent(String.self, forKey: .lastRun)
-    }
-}
-
 struct UPnPSettings: Equatable {
     let enabled: Bool
     let upnp: Bool
@@ -194,28 +191,49 @@ struct SQMQueue: Identifiable, Equatable {
     let revision: String
 }
 
-struct AdblockSettings: Equatable {
-    let enabled: Bool
-    let safeSearch: Bool
-    let debug: Bool
-    let revision: String
-}
-
-enum AdblockList: String, Identifiable {
-    case allowlist, blocklist
-    var id: String { rawValue }
-    var path: String { "/etc/adblock/adblock.\(rawValue)" }
-    var title: String { self == .allowlist ? "Allowlist" : "Blocklist" }
-}
-
-enum AdblockAction: String, CaseIterable {
-    case restart, reload, suspend, resume, stop
-}
-
 struct InstalledPackage: Identifiable {
     let name: String
     let version: String
     var id: String { name }
+}
+
+struct CrontabSnapshot: Equatable {
+    let text: String
+    let unverifiedEmpty: Bool
+}
+
+enum UCIOptionValue: Equatable {
+    case string(String)
+    case list([String])
+}
+
+struct UCIOption: Identifiable, Equatable {
+    let name: String
+    let value: UCIOptionValue
+    var id: String { name }
+}
+
+struct UCISection: Identifiable, Equatable {
+    let id: String
+    let type: String
+    let index: Int
+    let options: [UCIOption]
+    let revision: String
+
+    static func parse(id: String, values: [String: Any]) throws -> UCISection {
+        guard let type = values[".type"] as? String else { throw RPCError.invalidResponse }
+        var comparableValues = values
+        comparableValues.removeValue(forKey: ".index")
+        let data = try JSONSerialization.data(withJSONObject: comparableValues, options: [.sortedKeys])
+        let revision = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let options = values.compactMap { key, value -> UCIOption? in
+            guard !key.hasPrefix(".") else { return nil }
+            if let string = value as? String { return UCIOption(name: key, value: .string(string)) }
+            if let list = value as? [String] { return UCIOption(name: key, value: .list(list)) }
+            return nil
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return UCISection(id: id, type: type, index: values[".index"] as? Int ?? Int.max, options: options, revision: revision)
+    }
 }
 
 struct WireGuardPeer: Identifiable {
@@ -320,12 +338,20 @@ enum InitAction: String, CaseIterable {
 }
 
 enum RPCError: LocalizedError {
-    case invalidAddress, invalidResponse, rpc(Int), server(String)
+    case invalidAddress, invalidResponse, accessDenied, rpc(Int), server(String)
+
+    var isAccessDenied: Bool {
+        switch self {
+        case .accessDenied, .rpc(6): true
+        default: false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
         case .invalidAddress: "Enter a router address, for example https://192.168.1.1"
         case .invalidResponse: "The router returned an unexpected response."
+        case .accessDenied: "Access denied. The session may have expired, or this account may not have permission."
         case .rpc(let code): "ubus error: \(code). Check user permissions and method availability."
         case .server(let message): message
         }
@@ -352,6 +378,10 @@ struct RPCClient {
         let result = try await call(token: "00000000000000000000000000000000", object: "session", method: "login", arguments: ["username": username, "password": password])
         guard let token = result["ubus_rpc_session"] as? String else { throw RPCError.invalidResponse }
         return token
+    }
+
+    func keepSessionAlive(token: String) async throws {
+        _ = try await call(token: token, object: "system", method: "info")
     }
 
     func runDiagnostic(token: String, tool: DiagnosticTool, host: String) async throws -> DiagnosticResult {
@@ -471,7 +501,7 @@ struct RPCClient {
     }
 
     func wirelessStatus(token: String) async throws -> WirelessStatus {
-        let result = try await call(token: token, object: "network.wireless", method: "status")
+        let result = try await call(token: token, object: "luci-rpc", method: "getWirelessDevices")
         let configured: [String: [String: Any]]?
         let configurationError: String?
         do {
@@ -824,9 +854,157 @@ struct RPCClient {
         return data
     }
 
-    func adblockStatus(token: String) async throws -> AdblockStatus {
-        let data = try await cgiRequest(token: token, endpoint: "cgi-download", field: "path", value: "/var/run/adb_runtime.json")
-        return try JSONDecoder().decode(AdblockStatus.self, from: data)
+    func uciConfigurations(token: String) async throws -> [String] {
+        let result = try await call(token: token, object: "uci", method: "configs")
+        guard let configs = result["configs"] as? [String] else { throw RPCError.invalidResponse }
+        return configs.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    func uciSections(token: String, config: String) async throws -> [UCISection] {
+        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": config])
+        guard let values = result["values"] as? [String: [String: Any]] else { throw RPCError.invalidResponse }
+        return try values.map { try UCISection.parse(id: $0.key, values: $0.value) }
+            .sorted { $0.index == $1.index ? $0.id < $1.id : $0.index < $1.index }
+    }
+
+    func stageUCIOption(token: String, config: String, section: UCISection, option: UCIOption, updated: UCIOptionValue) async throws {
+        guard section.options.contains(option), !option.name.hasPrefix(".") else { throw RPCError.invalidResponse }
+        let value: Any
+        switch (option.value, updated) {
+        case (.string, .string(let text)):
+            guard text.utf8.count <= 65_536, !text.contains("\0") else { throw RPCError.server("The value is too large or contains a null character.") }
+            value = text
+        case (.list, .list(let entries)):
+            guard !entries.isEmpty, entries.count <= 1024,
+                  entries.allSatisfy({ !$0.contains("\0") && $0.utf8.count <= 4096 }) else {
+                throw RPCError.server("A list must contain between 1 and 1024 valid entries.")
+            }
+            value = entries
+        default: throw RPCError.invalidResponse
+        }
+        guard updated != option.value else { return }
+        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": config, "section": section.id])
+        guard let values = result["values"] as? [String: Any],
+              try UCISection.parse(id: section.id, values: values).revision == section.revision else {
+            throw RPCError.server("The section changed on the router. Reload it before saving.")
+        }
+        try await ensureNoStagedChanges(token: token)
+        _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": config, "section": section.id, "values": [option.name: value]])
+    }
+
+    func crontab(token: String) async throws -> CrontabSnapshot {
+        do {
+            let result = try await call(token: token, object: "file", method: "read", arguments: ["path": "/etc/crontabs/root"])
+            guard let text = result["data"] as? String else { throw RPCError.invalidResponse }
+            guard text.utf8.count <= 65_536 else { throw RPCError.server("The scheduled tasks file is too large to edit.") }
+            return CrontabSnapshot(text: text, unverifiedEmpty: false)
+        } catch RPCError.rpc(5) {
+            return CrontabSnapshot(text: "", unverifiedEmpty: true)
+        }
+    }
+
+    func saveCrontab(token: String, original: CrontabSnapshot, updated: String) async throws {
+        guard updated.utf8.count <= 65_536, !updated.contains("\0") else {
+            throw RPCError.server("The scheduled tasks file must be no larger than 64 KiB and cannot contain null characters.")
+        }
+        guard try await crontab(token: token) == original else { throw RPCError.server("Scheduled tasks changed on the router. Reload them before saving.") }
+        guard updated != original.text else { return }
+        _ = try await call(token: token, object: "file", method: "write", arguments: ["path": "/etc/crontabs/root", "data": updated])
+    }
+
+    func reloadCron(token: String) async throws {
+        let result = try await call(token: token, object: "file", method: "exec", arguments: ["command": "/etc/init.d/cron", "params": ["reload"]])
+        guard let code = result["code"] as? Int else { throw RPCError.invalidResponse }
+        guard code == 0 else { throw RPCError.server("Cron reload failed with exit code \(code).") }
+    }
+
+    func authorizedSSHKeys(token: String) async throws -> String {
+        let result = try await call(token: token, object: "file", method: "read", arguments: ["path": "/etc/dropbear/authorized_keys"])
+        guard let text = result["data"] as? String else { throw RPCError.invalidResponse }
+        guard text.utf8.count <= 65_536 else { throw RPCError.server("The authorized keys file is too large to edit.") }
+        return text
+    }
+
+    func saveAuthorizedSSHKeys(token: String, original: String, updated: String) async throws {
+        guard updated.utf8.count <= 65_536, !updated.contains("\0"), !updated.contains("-----BEGIN ") else {
+            throw RPCError.server("Enter public keys only, up to 64 KiB.")
+        }
+        guard try await authorizedSSHKeys(token: token) == original else {
+            throw RPCError.server("Authorized keys changed on the router. Reload them before saving.")
+        }
+        guard updated != original else { return }
+        _ = try await call(token: token, object: "file", method: "write", arguments: ["path": "/etc/dropbear/authorized_keys", "data": updated, "mode": 384])
+    }
+
+    func sshInstances(token: String) async throws -> [SSHInstance] {
+        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": "dropbear", "type": "dropbear"])
+        guard let values = result["values"] as? [String: [String: Any]] else { throw RPCError.invalidResponse }
+        return try values.map { id, value in
+            func flag(_ key: String, default defaultValue: Bool) -> Bool {
+                guard let raw = value[key] as? String else { return defaultValue }
+                return ["1", "on", "true", "yes"].contains(raw.lowercased())
+            }
+            let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+            let revision = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let direct = value["DirectInterface"] as? String ?? ""
+            let addresses = value["Interface"] as? String ?? ""
+            let binding: SSHBinding = !direct.isEmpty ? .direct(direct) : (!addresses.isEmpty ? .addresses(addresses) : .all)
+            return SSHInstance(id: id, enabled: flag("enable", default: true),
+                               port: value["Port"] as? String ?? "22",
+                               passwordAuth: flag("PasswordAuth", default: true),
+                               rootPasswordAuth: flag("RootPasswordAuth", default: true),
+                               gatewayPorts: flag("GatewayPorts", default: false), binding: binding, revision: revision)
+        }.sorted { $0.id < $1.id }
+    }
+
+    func stageNewSSHInstance(token: String) async throws {
+        try await ensureNoStagedChanges(token: token)
+        _ = try await call(token: token, object: "uci", method: "add", arguments: ["config": "dropbear", "type": "dropbear", "values": ["enable": "0"]])
+    }
+
+    func stageRemoveSSHInstance(token: String, instance: SSHInstance) async throws {
+        guard try await sshInstances(token: token).contains(instance) else { throw RPCError.server("SSH settings changed. Reload them before removing the instance.") }
+        try await ensureNoStagedChanges(token: token)
+        _ = try await call(token: token, object: "uci", method: "delete", arguments: ["config": "dropbear", "section": instance.id])
+    }
+
+    func stageSSHInstance(token: String, original: SSHInstance, enabled: Bool, port: String,
+                          passwordAuth: Bool, rootPasswordAuth: Bool, gatewayPorts: Bool, binding: SSHBinding? = nil) async throws {
+        guard !port.isEmpty, port.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(port), (1...65535).contains(number) else {
+            throw RPCError.server("Enter a port between 1 and 65535.")
+        }
+        guard try await sshInstances(token: token).contains(original) else { throw RPCError.server("SSH settings changed. Reload them before saving.") }
+        if let binding, binding != original.binding {
+            let name: String
+            switch binding {
+            case .all: name = ""
+            case .addresses(let value), .direct(let value):
+                guard !value.isEmpty else { throw RPCError.server("Select a network interface.") }
+                name = value
+            }
+            if !name.isEmpty {
+                let network = try await call(token: token, object: "network.interface", method: "dump")
+                guard let interfaces = network["interface"] as? [[String: Any]], interfaces.contains(where: { ($0["interface"] as? String) == name }) else {
+                    throw RPCError.server("The selected network interface is no longer available.")
+                }
+            }
+        }
+        try await ensureNoStagedChanges(token: token)
+        var values: [String: String] = [:]
+        if enabled != original.enabled { values["enable"] = enabled ? "1" : "0" }
+        if port != original.port { values["Port"] = port }
+        if passwordAuth != original.passwordAuth { values["PasswordAuth"] = passwordAuth ? "on" : "off" }
+        if rootPasswordAuth != original.rootPasswordAuth { values["RootPasswordAuth"] = rootPasswordAuth ? "on" : "off" }
+        if gatewayPorts != original.gatewayPorts { values["GatewayPorts"] = gatewayPorts ? "on" : "off" }
+        if let binding, binding != original.binding {
+            switch binding {
+            case .all: values["Interface"] = ""; values["DirectInterface"] = ""
+            case .addresses(let name): values["Interface"] = name; values["DirectInterface"] = ""
+            case .direct(let name): values["Interface"] = ""; values["DirectInterface"] = name
+            }
+        }
+        guard !values.isEmpty else { return }
+        _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": "dropbear", "section": original.id, "values": values])
     }
 
     func upnpSettings(token: String) async throws -> UPnPSettings {
@@ -900,50 +1078,56 @@ struct RPCClient {
         _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": "sqm", "section": original.id, "values": values])
     }
 
-    func adblockSettings(token: String) async throws -> AdblockSettings {
-        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": "adblock", "section": "global"])
-        guard let values = result["values"] as? [String: Any], values[".type"] as? String == "adblock" else { throw RPCError.invalidResponse }
-        let data = try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])
-        let revision = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return AdblockSettings(enabled: (values["adb_enabled"] as? String) == "1",
-                               safeSearch: (values["adb_safesearch"] as? String) == "1",
-                               debug: (values["adb_debug"] as? String) == "1", revision: revision)
-    }
-
-    func stageAdblockSettings(token: String, original: AdblockSettings, enabled: Bool, safeSearch: Bool, debug: Bool) async throws {
-        guard try await adblockSettings(token: token) == original else { throw RPCError.server("Adblock settings changed. Reload them before saving.") }
-        try await ensureNoStagedChanges(token: token)
-        var values: [String: String] = [:]
-        if enabled != original.enabled { values["adb_enabled"] = enabled ? "1" : "0" }
-        if safeSearch != original.safeSearch { values["adb_safesearch"] = safeSearch ? "1" : "0" }
-        if debug != original.debug { values["adb_debug"] = debug ? "1" : "0" }
-        guard !values.isEmpty else { return }
-        _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": "adblock", "section": "global", "values": values])
-    }
-
-    func adblockList(token: String, list: AdblockList) async throws -> String {
-        let data = try await cgiRequest(token: token, endpoint: "cgi-download", field: "path", value: list.path)
-        guard data.count < 100_000 else { throw RPCError.server("The list is too large to edit safely.") }
-        guard let text = String(data: data, encoding: .utf8) else { throw RPCError.invalidResponse }
-        return text
-    }
-
-    func saveAdblockList(token: String, list: AdblockList, original: String, updated: String) async throws {
-        guard updated.utf8.count < 100_000, !updated.contains("\0") else { throw RPCError.server("The list is too large or contains invalid characters.") }
-        let current = try await adblockList(token: token, list: list)
-        guard current == original else { throw RPCError.server("The list changed on the router. Reload it before saving.") }
-        _ = try await call(token: token, object: "file", method: "write", arguments: ["path": list.path, "data": updated])
-    }
-
-    func adblockAction(token: String, action: AdblockAction) async throws {
-        _ = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: "/etc/init.d/adblock \(action.rawValue)")
-    }
-
     func installedPackages(token: String) async throws -> [InstalledPackage] {
-        let result = try await call(token: token, object: "rpc-sys", method: "packagelist", arguments: ["all": true])
-        guard let packages = result["packages"] as? [String: String] else { throw RPCError.invalidResponse }
-        return packages.map { InstalledPackage(name: $0.key, version: $0.value) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        for command in ["/usr/libexec/package-manager-call list-installed", "/usr/libexec/opkg-call list-installed"] {
+            do {
+                let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: command)
+                return try Self.parseInstalledPackages(data)
+            } catch is CancellationError { throw CancellationError() }
+            catch let error as URLError { throw error }
+            catch { continue }
+        }
+        do {
+            let result = try await call(token: token, object: "rpc-sys", method: "packagelist", arguments: ["all": true])
+            guard let packages = result["packages"] as? [String: String] else { throw RPCError.invalidResponse }
+            return packages.map { InstalledPackage(name: $0.key, version: $0.value) }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        } catch {
+            throw RPCError.server("Could not load installed packages. Check that LuCI's package manager and cgi-io are installed and this account has access.")
+        }
+    }
+
+    static func parseInstalledPackages(_ data: Data) throws -> [InstalledPackage] {
+        guard data.count <= 8_000_000, let text = String(data: data, encoding: .utf8) else { throw RPCError.invalidResponse }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") {
+            guard let entries = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw RPCError.invalidResponse }
+            let packages = entries.compactMap { item -> InstalledPackage? in
+                guard let name = item["name"] as? String, let version = item["version"] as? String else { return nil }
+                return InstalledPackage(name: name, version: version)
+            }
+            guard entries.isEmpty || !packages.isEmpty else { throw RPCError.invalidResponse }
+            return packages.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        var packages: [InstalledPackage] = []
+        var name: String?
+        var version: String?
+        var status: String?
+        func appendPackage() {
+            if let name, let version, status == nil || status?.split(separator: " ").contains("installed") == true {
+                packages.append(InstalledPackage(name: name, version: version))
+            }
+            name = nil; version = nil; status = nil
+        }
+        for raw in text.components(separatedBy: .newlines) {
+            if raw.isEmpty { appendPackage(); continue }
+            if raw.hasPrefix("Package: ") { name = String(raw.dropFirst(9)) }
+            else if raw.hasPrefix("Version: ") { version = String(raw.dropFirst(9)) }
+            else if raw.hasPrefix("Status: ") { status = String(raw.dropFirst(8)) }
+        }
+        appendPackage()
+        guard !packages.isEmpty else { throw RPCError.invalidResponse }
+        return packages.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     func processes(token: String) async throws -> [RouterProcess] {
@@ -1007,7 +1191,10 @@ struct RPCClient {
         guard let http = response as? HTTPURLResponse else { throw RPCError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else { throw RPCError.server("HTTP \(http.statusCode) while contacting the router.") }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw RPCError.invalidResponse }
-        if let error = json["error"] as? [String: Any] { throw RPCError.server(error["message"] as? String ?? "JSON-RPC error.") }
+        if let error = json["error"] as? [String: Any] {
+            if error["code"] as? Int == -32002 { throw RPCError.accessDenied }
+            throw RPCError.server(error["message"] as? String ?? "JSON-RPC error.")
+        }
         guard let result = json["result"] as? [Any], let status = result.first as? Int else { throw RPCError.invalidResponse }
         guard status == 0 else { throw RPCError.rpc(status) }
         return result.count > 1 ? (result[1] as? [String: Any] ?? [:]) : [:]

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 @main
 struct OWRTMacApp: App {
@@ -18,6 +19,9 @@ private enum RouterSection: String, CaseIterable, Identifiable {
     case firewall = "Firewall"
     case settings = "General Settings"
     case startup = "Startup"
+    case ssh = "SSH Access"
+    case scheduledTasks = "Scheduled Tasks"
+    case terminal = "Terminal"
     case logs = "Logs"
     case processes = "Processes"
     case packages = "Software"
@@ -40,6 +44,9 @@ private enum RouterSection: String, CaseIterable, Identifiable {
         case .firewall: "shield.lefthalf.filled"
         case .settings: "gearshape"
         case .startup: "power"
+        case .ssh: "terminal"
+        case .scheduledTasks: "calendar.badge.clock"
+        case .terminal: "terminal"
         case .logs: "doc.text"
         case .processes: "list.bullet.rectangle"
         case .packages: "shippingbox"
@@ -99,14 +106,17 @@ struct ContentView: View {
     @State private var pendingBusy = false
     @State private var pendingNotice: String?
     @State private var certificateWarning: CertificateWarning?
-    @State private var certificateDecision: CheckedContinuation<Bool, Never>?
+    @State private var certificateDecision: CheckedContinuation<CertificateDecision, Never>?
+    @State private var keepAliveBusy = false
+    @State private var recoveryBlocked = false
+    @StateObject private var sshSession = SSHSession()
 
     var body: some View {
         navigationContainer {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 if overview != nil {
-                    Button { overview = nil; client = nil; token = nil } label: {
+                    Button { sshSession.reset(); overview = nil; client = nil; token = nil } label: {
                         Label("Devices", systemImage: "chevron.left")
                     }
                     .disabled(loading || pendingDeadline != nil || pendingBusy)
@@ -180,12 +190,20 @@ struct ContentView: View {
             }
 
             if let overview {
+                if section == .terminal {
+                    SSHTerminalView(session: sshSession, routerAddress: address, defaultUsername: username)
+                        .padding(24)
+                } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 24) {
                             if section == .settings, let client, let token {
                                 SystemSettingsView(client: client, token: token, rollbackDeadline: $pendingDeadline)
                             } else if section == .startup, let client, let token {
                                 StartupView(client: client, token: token)
+                            } else if section == .ssh, let client, let token {
+                                SSHView(client: client, token: token, interfaces: overview.interfaces.map(\.name), deadline: $pendingDeadline)
+                            } else if section == .scheduledTasks, let client, let token {
+                                ScheduledTasksView(client: client, token: token)
                             } else if section == .traffic, let client, let token {
                                 TrafficView(client: client, token: token)
                             } else if section == .reboot, let client, let token {
@@ -272,6 +290,7 @@ struct ContentView: View {
                             }
                         }.padding(24)
                     }
+                }
             } else if devices.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
@@ -339,14 +358,26 @@ struct ContentView: View {
             do { devices = try store.load() }
             catch { self.error = "Could not load saved devices: \(error.localizedDescription)" }
         }
+        .onDisappear { sshSession.reset() }
+        .task(id: token) {
+            while !Task.isCancelled, token != nil {
+                await keepSessionAlive()
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+                catch { return }
+            }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            Task { await keepSessionAlive() }
+        }
         .alert("Untrusted certificate", isPresented: Binding(
             get: { certificateWarning != nil },
-            set: { if !$0 { resolveCertificate(false) } }
+            set: { if !$0 { resolveCertificate(.reject) } }
         ), presenting: certificateWarning) { _ in
-            Button("Cancel", role: .cancel) { resolveCertificate(false) }
-            Button("Trust for This Connection") { resolveCertificate(true) }
+            Button("Cancel", role: .cancel) { resolveCertificate(.reject) }
+            Button("Trust for This Connection") { resolveCertificate(.connection) }
+            Button("Always Trust This Certificate") { resolveCertificate(.always) }
         } message: { warning in
-            Text("The certificate for \(warning.host) could not be verified. Only continue if you have verified this fingerprint through a trusted channel.\n\nSubject: \(warning.subject)\nSHA-256: \(warning.fingerprint)\n\nYour credentials could be exposed to an impersonator.")
+            Text("The certificate for \(warning.host):\(warning.port) could not be verified. Only continue if you have verified this fingerprint through a trusted channel. Always Trust remembers this exact certificate for this host and port.\n\nSubject: \(warning.subject)\nSHA-256: \(warning.fingerprint)\n\nYour credentials could be exposed to an impersonator.")
         }
         .alert("Unencrypted connection", isPresented: $confirmHTTP) {
             Button("Cancel", role: .cancel) { }
@@ -382,6 +413,9 @@ struct ContentView: View {
                     Section("System") {
                         Label(RouterSection.settings.rawValue, systemImage: RouterSection.settings.symbol).tag(RouterSection.settings)
                         Label(RouterSection.startup.rawValue, systemImage: RouterSection.startup.symbol).tag(RouterSection.startup)
+                        Label(RouterSection.ssh.rawValue, systemImage: RouterSection.ssh.symbol).tag(RouterSection.ssh)
+                        Label(RouterSection.terminal.rawValue, systemImage: RouterSection.terminal.symbol).tag(RouterSection.terminal)
+                        Label(RouterSection.scheduledTasks.rawValue, systemImage: RouterSection.scheduledTasks.symbol).tag(RouterSection.scheduledTasks)
                         Label(RouterSection.logs.rawValue, systemImage: RouterSection.logs.symbol).tag(RouterSection.logs)
                         Label(RouterSection.processes.rawValue, systemImage: RouterSection.processes.symbol).tag(RouterSection.processes)
                         Label(RouterSection.packages.rawValue, systemImage: RouterSection.packages.symbol).tag(RouterSection.packages)
@@ -475,6 +509,7 @@ struct ContentView: View {
     }
 
     private func selectDevice(_ id: UUID?) {
+        sshSession.reset()
         client = nil
         token = nil
         overview = nil
@@ -491,6 +526,7 @@ struct ContentView: View {
     }
 
     private func newDevice() {
+        sshSession.reset()
         selectedID = nil
         name = ""
         address = "https://192.168.1.1"
@@ -537,7 +573,7 @@ struct ContentView: View {
         } catch { self.error = "Could not delete device: \(error.localizedDescription)" }
     }
 
-    private func resolveCertificate(_ approved: Bool) {
+    private func resolveCertificate(_ approved: CertificateDecision) {
         let decision = certificateDecision
         certificateDecision = nil
         certificateWarning = nil
@@ -564,6 +600,7 @@ struct ContentView: View {
         client = nil
         token = nil
         overview = nil
+        recoveryBlocked = false
         do {
             let delegate = CertificateTrustDelegate { warning in
                 await withCheckedContinuation { continuation in
@@ -619,6 +656,33 @@ struct ContentView: View {
         error = nil
         do { overview = try await client.overview(token: token) }
         catch { self.error = error.localizedDescription }
+    }
+
+    private func keepSessionAlive() async {
+        guard !keepAliveBusy, let client, let currentToken = token else { return }
+        keepAliveBusy = true
+        defer { keepAliveBusy = false }
+        do {
+            try await client.keepSessionAlive(token: currentToken)
+        } catch let heartbeatError as RPCError where heartbeatError.isAccessDenied {
+            guard !recoveryBlocked, pendingDeadline == nil, token == currentToken else { return }
+            do {
+                let newToken = try await client.login(username: username, password: password)
+                try await client.keepSessionAlive(token: newToken)
+                guard token == currentToken, pendingDeadline == nil else { return }
+                token = newToken
+                error = nil
+            } catch let verificationError as RPCError where verificationError.isAccessDenied {
+                guard token == currentToken else { return }
+                recoveryBlocked = true
+                self.error = "The router rejected session recovery. Check the account permissions and reconnect."
+            } catch {
+                guard token == currentToken else { return }
+                self.error = "The router session expired and could not be restored: \(error.localizedDescription)"
+            }
+        } catch {
+            // Temporary connectivity errors are retried on the next keep-alive.
+        }
     }
 
     private func uptime(_ seconds: TimeInterval) -> String {

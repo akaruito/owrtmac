@@ -13,6 +13,7 @@ struct ApplicationsView: View {
     @State private var loaded = false
     @State private var error: String?
     @State private var selected: LuCIApplication?
+    @State private var configurationApp: LuCIApplication?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -40,20 +41,17 @@ struct ApplicationsView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if application.id == "services/adblock" || application.id == "services/upnp" || application.id == "network/sqm" {
+                        if application.id == "services/upnp" || application.id == "network/sqm" {
                             Button("Open") { selected = application }
                         }
-                        if let url = client.luciURL(for: application) {
-                            Link("Open in LuCI", destination: url)
-                                .help("Open this application in your browser")
-                        }
+                        Button("Configuration…") { configurationApp = application }
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
                 }
                 if !applications.isEmpty {
-                    Text("Some applications open in your browser until native controls are available. You may need to sign in to LuCI separately.")
+                    Text("Configuration opens a native UCI editor. Select the configuration used by the application; some actions and settings may require dedicated controls.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -64,9 +62,10 @@ struct ApplicationsView: View {
                 UPnPView(client: client, token: token, readOnly: application.readOnly, deadline: $deadline)
             } else if application.id == "network/sqm" {
                 SQMView(client: client, token: token, readOnly: application.readOnly, deadline: $deadline)
-            } else {
-                AdblockView(client: client, token: token, readOnly: application.readOnly, deadline: $deadline)
             }
+        }
+        .sheet(item: $configurationApp) { application in
+            UCIConfigurationView(client: client, token: token, application: application, deadline: $deadline)
         }
     }
 
