@@ -1,0 +1,623 @@
+import SwiftUI
+
+@main
+struct OWRTMacApp: App {
+    var body: some Scene {
+        WindowGroup { ContentView() }
+            .windowResizability(.contentMinSize)
+    }
+}
+
+private enum RouterSection: String, CaseIterable, Identifiable {
+    case overview = "Overview"
+    case interfaces = "Interfaces"
+    case leases = "DHCP Leases"
+    case wireless = "Wireless"
+    case networkApps = "Network Apps"
+    case firewall = "Firewall"
+    case settings = "General Settings"
+    case startup = "Startup"
+    case logs = "Logs"
+    case processes = "Processes"
+    case packages = "Software"
+    case reboot = "Reboot"
+    case resources = "Live Resources"
+    case traffic = "Live Traffic"
+    case services = "Applications"
+    case vpn = "VPN Applications"
+    case wireguard = "WireGuard"
+
+    var id: Self { self }
+    var symbol: String {
+        switch self {
+        case .overview: "gauge.with.dots.needle.33percent"
+        case .interfaces: "network"
+        case .leases: "person.2"
+        case .wireless: "wifi"
+        case .networkApps: "square.stack.3d.up"
+        case .firewall: "shield.lefthalf.filled"
+        case .settings: "gearshape"
+        case .startup: "power"
+        case .logs: "doc.text"
+        case .processes: "list.bullet.rectangle"
+        case .packages: "shippingbox"
+        case .reboot: "restart"
+        case .resources: "chart.bar"
+        case .traffic: "chart.xyaxis.line"
+        case .services: "square.stack.3d.up"
+        case .vpn: "lock.shield"
+        case .wireguard: "network.badge.shield.half.filled"
+        }
+    }
+}
+
+private struct ToolbarGlassContainer: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: 8) { content }
+        } else {
+            content
+        }
+    }
+}
+
+private struct ToolbarSurface: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content.glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
+    }
+}
+
+struct ContentView: View {
+    private let store = DeviceStore()
+    @State private var devices: [Device] = []
+    @State private var section: RouterSection = .overview
+    @State private var searchText = ""
+    @AppStorage("deviceListView") private var listView = false
+    @AppStorage("deviceSortDescending") private var sortDescending = false
+    @State private var selectedID: UUID?
+    @State private var name = ""
+    @State private var confirmDelete = false
+    @State private var confirmHTTP = false
+    @State private var pendingInterface: NetworkInterface?
+    @State private var showingEditor = false
+    @State private var connectAfterSave = false
+    @State private var address = "https://192.168.1.1"
+    @State private var username = "root"
+    @State private var password = ""
+    @State private var client: RPCClient?
+    @State private var token: String?
+    @State private var overview: RouterOverview?
+    @State private var error: String?
+    @State private var loading = false
+    @State private var pendingDeadline: Date?
+    @State private var pendingBusy = false
+    @State private var pendingNotice: String?
+    @State private var certificateWarning: CertificateWarning?
+    @State private var certificateDecision: CheckedContinuation<Bool, Never>?
+
+    var body: some View {
+        navigationContainer {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                if overview != nil {
+                    Button { overview = nil; client = nil; token = nil } label: {
+                        Label("Devices", systemImage: "chevron.left")
+                    }
+                    .disabled(loading || pendingDeadline != nil || pendingBusy)
+                } else {
+                    Text("Devices").font(.largeTitle.bold())
+                }
+                Spacer()
+                if loading { ProgressView().controlSize(.small) }
+                if overview == nil {
+                    Button {
+                        newDevice()
+                        showingEditor = true
+                    } label: {
+                        Image(systemName: "plus").frame(width: 38, height: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(ToolbarSurface())
+                    .help("Add device")
+                    .accessibilityLabel("Add device")
+                    .disabled(loading)
+
+                    HStack(spacing: 0) {
+                        viewModeButton("square.grid.2x2", label: "Grid view", isSelected: !listView) { listView = false }
+                        viewModeButton("list.bullet", label: "List view", isSelected: listView) { listView = true }
+                    }
+                    .padding(3)
+                    .modifier(ToolbarSurface())
+
+                    Button { sortDescending.toggle() } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .frame(width: 42, height: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(ToolbarSurface())
+                    .help(sortDescending ? "Sort by name, descending" : "Sort by name, ascending")
+                    .accessibilityLabel("Change sort order")
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Search", text: $searchText).textFieldStyle(.plain)
+                        if !searchText.isEmpty {
+                            Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                                .buttonStyle(.plain).accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, 14).frame(width: 180, height: 38)
+                    .modifier(ToolbarSurface())
+                }
+            }
+            .modifier(ToolbarGlassContainer())
+            .padding(24)
+
+            if let deadline = pendingDeadline {
+                GroupBox {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Confirm configuration changes").font(.headline)
+                            Text("Changes will be rolled back unless confirmed before \(deadline.formatted(date: .omitted, time: .standard)).")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Revert") { Task { await finishPendingChange(keep: false) } }
+                        Button("Keep Changes") { Task { await finishPendingChange(keep: true) } }
+                    }.disabled(pendingBusy)
+                }.padding(.horizontal, 24).padding(.bottom, 12)
+            }
+            if let pendingNotice { Text(pendingNotice).foregroundStyle(.secondary).padding(.horizontal, 24).padding(.bottom, 12) }
+            if let error {
+                Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    .padding(.horizontal, 24).padding(.bottom, 12)
+            }
+
+            if let overview {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 24) {
+                            if section == .settings, let client, let token {
+                                SystemSettingsView(client: client, token: token, rollbackDeadline: $pendingDeadline)
+                            } else if section == .startup, let client, let token {
+                                StartupView(client: client, token: token)
+                            } else if section == .traffic, let client, let token {
+                                TrafficView(client: client, token: token)
+                            } else if section == .reboot, let client, let token {
+                                RebootView(client: client, token: token, hasPendingChange: pendingDeadline != nil)
+                            } else if section == .firewall, let client, let token {
+                                FirewallView(client: client, token: token, deadline: $pendingDeadline)
+                            } else if section == .wireless, let client, let token {
+                                WirelessView(client: client, token: token, deadline: $pendingDeadline)
+                            } else if section == .packages, let client, let token {
+                                PackagesView(client: client, token: token)
+                            } else if section == .processes, let client, let token {
+                                ProcessesView(client: client, token: token)
+                            } else if section == .logs, let client, let token {
+                                LogsView(client: client, token: token)
+                            } else if section == .leases, let client, let token {
+                                DHCPLeasesView(client: client, token: token, deadline: $pendingDeadline)
+                            } else if section == .wireguard, let client, let token {
+                                WireGuardView(client: client, token: token,
+                                              interfaces: overview.interfaces.filter { $0.protocolName == "wireguard" },
+                                              loading: loading,
+                                              refresh: { Task { await refresh() } },
+                                              change: { pendingInterface = $0 })
+                            } else if (section == .services || section == .vpn || section == .networkApps), let client, let token {
+                                ApplicationsView(client: client, token: token, username: username, password: password, deadline: $pendingDeadline,
+                                                 category: section == .services ? .services : section == .vpn ? .vpn : .network)
+                                    .id(section)
+                            } else {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(section.rawValue).font(.largeTitle.bold())
+                                    Text(overview.model).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Refresh") { Task { await refresh() } }.disabled(loading)
+                            }
+                            if section == .overview {
+                                GroupBox("System") {
+                                    LabeledContent("Hostname", value: overview.hostname)
+                                    LabeledContent("Version", value: overview.release)
+                                    LabeledContent("Uptime", value: uptime(overview.uptime))
+                                    if let architecture = overview.architecture { LabeledContent("Architecture", value: architecture) }
+                                    if let kernel = overview.kernel { LabeledContent("Kernel", value: kernel) }
+                                }
+                            } else if section == .resources {
+                                GroupBox("Memory") {
+                                    if let memory = overview.memory, memory.total > 0 {
+                                        let used = memory.total - memory.free
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            LabeledContent("Used", value: "\(ByteCountFormatter.string(fromByteCount: Int64(clamping: used), countStyle: .memory)) / \(ByteCountFormatter.string(fromByteCount: Int64(clamping: memory.total), countStyle: .memory))")
+                                            ProgressView(value: Double(used), total: Double(memory.total))
+                                            if let available = memory.available { LabeledContent("Available", value: ByteCountFormatter.string(fromByteCount: Int64(clamping: available), countStyle: .memory)) }
+                                        }
+                                    } else { Text("Memory data unavailable").foregroundStyle(.secondary) }
+                                }
+                                GroupBox("Load average") {
+                                    if overview.loadAverage.isEmpty { Text("Load data unavailable").foregroundStyle(.secondary) }
+                                    else { LabeledContent("1 / 5 / 15 minutes", value: overview.loadAverage.map { String(format: "%.2f", $0) }.joined(separator: " / ")) }
+                                }
+                                Text("Snapshot from the router. Refresh to update.").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                GroupBox("Interfaces") {
+                                    if overview.interfaces.isEmpty {
+                                        Text("No interfaces found").foregroundStyle(.secondary)
+                                    } else {
+                                        ForEach(overview.interfaces) { interface in
+                                            HStack {
+                                                Image(systemName: "circle.fill").font(.caption2).foregroundStyle(interface.isUp ? .green : .secondary)
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(interface.name).font(.headline)
+                                                    Text([interface.protocolName, interface.device].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                                                }
+                                                Spacer()
+                                                Text(interface.addresses.joined(separator: ", ")).foregroundStyle(.secondary)
+                                                Text(interface.isUp ? "Up" : "Down").foregroundStyle(.secondary)
+                                                Button(interface.isUp ? "Stop" : "Start") { pendingInterface = interface }
+                                                    .disabled(loading)
+                                            }.padding(.vertical, 3)
+                                        }
+                                    }
+                                }
+                            }
+                            }
+                        }.padding(24)
+                    }
+            } else if devices.isEmpty {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.router").font(.system(size: 40)).foregroundStyle(.secondary)
+                    Text("No devices yet").font(.title2)
+                    Text("Add a router to get started.").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity)
+                Spacer()
+            } else if filteredDevices.isEmpty {
+                Spacer()
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.title).foregroundStyle(.secondary)
+                    Text("No matching devices").font(.headline)
+                    Text("Try a different search.").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                ScrollView {
+                    if listView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(filteredDevices) { device in deviceButton(device, compact: true) }
+                        }.padding(24)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 300), spacing: 16)], alignment: .leading, spacing: 16) {
+                            ForEach(filteredDevices) { device in deviceButton(device, compact: false) }
+                        }.padding(24)
+                    }
+                }
+            }
+        }
+        }
+        .frame(minWidth: 650, minHeight: 450)
+        .sheet(isPresented: $showingEditor, onDismiss: {
+            if connectAfterSave { connectAfterSave = false; requestConnection() }
+        }) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(selectedID == nil ? "Add Device" : "Edit Device").font(.title2.bold())
+                TextField("Device name", text: $name)
+                TextField("Router address", text: $address)
+                TextField("Username", text: $username)
+                SecureField("Password", text: $password)
+                Text("Verify untrusted HTTPS certificates before connecting. HTTP sends your password without encryption.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { showingEditor = false }
+                    Button("Save") { saveDevice() }
+                        .disabled(!canSave)
+                    Button("Save & Connect") { saveDevice(connect: true) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canSave)
+                }
+            }.padding(24).frame(width: 420)
+        }
+        .task(id: pendingDeadline) {
+            guard let deadline = pendingDeadline else { return }
+            let delay = max(0, deadline.timeIntervalSinceNow) + 2
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, pendingDeadline == deadline else { return }
+            pendingDeadline = nil
+            pendingNotice = "The confirmation period has ended. Refresh to check the router's current state."
+        }
+        .onAppear {
+            do { devices = try store.load() }
+            catch { self.error = "Could not load saved devices: \(error.localizedDescription)" }
+        }
+        .alert("Untrusted certificate", isPresented: Binding(
+            get: { certificateWarning != nil },
+            set: { if !$0 { resolveCertificate(false) } }
+        ), presenting: certificateWarning) { _ in
+            Button("Cancel", role: .cancel) { resolveCertificate(false) }
+            Button("Trust for This Connection") { resolveCertificate(true) }
+        } message: { warning in
+            Text("The certificate for \(warning.host) could not be verified. Only continue if you have verified this fingerprint through a trusted channel.\n\nSubject: \(warning.subject)\nSHA-256: \(warning.fingerprint)\n\nYour credentials could be exposed to an impersonator.")
+        }
+        .alert("Unencrypted connection", isPresented: $confirmHTTP) {
+            Button("Cancel", role: .cancel) { }
+            Button("Connect over HTTP") { Task { await connect() } }
+        } message: {
+            Text("HTTP does not encrypt your connection. Your username, password, and router data can be read or changed by others on the network. Continue only if you accept this risk.")
+        }
+        .alert(item: $pendingInterface) { interface in
+            let action = interface.isUp ? "Stop" : "Start"
+            return Alert(
+                title: Text("\(action) \(interface.name)?"),
+                message: Text("Changing an interface can interrupt network access to the router. The change takes effect immediately."),
+                primaryButton: .default(Text(action)) { Task { await changeInterface(interface) } },
+                secondaryButton: .cancel()
+            )
+        }
+        .alert("Delete device?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive) { deleteDevice() }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The saved device and its password will be removed.")
+        }
+    }
+
+    @ViewBuilder
+    private func navigationContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if let overview {
+            NavigationSplitView {
+                List(selection: $section) {
+                    Section(overview.hostname) {
+                        Label(RouterSection.overview.rawValue, systemImage: RouterSection.overview.symbol).tag(RouterSection.overview)
+                    }
+                    Section("System") {
+                        Label(RouterSection.settings.rawValue, systemImage: RouterSection.settings.symbol).tag(RouterSection.settings)
+                        Label(RouterSection.startup.rawValue, systemImage: RouterSection.startup.symbol).tag(RouterSection.startup)
+                        Label(RouterSection.logs.rawValue, systemImage: RouterSection.logs.symbol).tag(RouterSection.logs)
+                        Label(RouterSection.processes.rawValue, systemImage: RouterSection.processes.symbol).tag(RouterSection.processes)
+                        Label(RouterSection.packages.rawValue, systemImage: RouterSection.packages.symbol).tag(RouterSection.packages)
+                        Label(RouterSection.reboot.rawValue, systemImage: RouterSection.reboot.symbol).tag(RouterSection.reboot)
+                    }
+                    Section("Services") {
+                        Label(RouterSection.services.rawValue, systemImage: RouterSection.services.symbol).tag(RouterSection.services)
+                    }
+                    Section("Network") {
+                        Label(RouterSection.interfaces.rawValue, systemImage: RouterSection.interfaces.symbol).tag(RouterSection.interfaces)
+                        Label(RouterSection.wireless.rawValue, systemImage: RouterSection.wireless.symbol).tag(RouterSection.wireless)
+                        Label(RouterSection.firewall.rawValue, systemImage: RouterSection.firewall.symbol).tag(RouterSection.firewall)
+                        Label(RouterSection.networkApps.rawValue, systemImage: RouterSection.networkApps.symbol).tag(RouterSection.networkApps)
+                        Label(RouterSection.leases.rawValue, systemImage: RouterSection.leases.symbol).tag(RouterSection.leases)
+                    }
+                    Section("VPN") {
+                        Label(RouterSection.wireguard.rawValue, systemImage: RouterSection.wireguard.symbol).tag(RouterSection.wireguard)
+                        Label(RouterSection.vpn.rawValue, systemImage: RouterSection.vpn.symbol).tag(RouterSection.vpn)
+                    }
+                    Section("Statistics") {
+                        Label(RouterSection.resources.rawValue, systemImage: RouterSection.resources.symbol).tag(RouterSection.resources)
+                        Label(RouterSection.traffic.rawValue, systemImage: RouterSection.traffic.symbol).tag(RouterSection.traffic)
+                    }
+                }
+                .listStyle(.sidebar)
+                .navigationSplitViewColumnWidth(min: 160, ideal: 200)
+            } detail: {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+
+    private var filteredDevices: [Device] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return devices.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.address.localizedCaseInsensitiveContains(query) }
+            .sorted { left, right in
+                let comparison = left.name.localizedStandardCompare(right.name)
+                if comparison == .orderedSame { return left.id.uuidString < right.id.uuidString }
+                return sortDescending ? comparison == .orderedDescending : comparison == .orderedAscending
+            }
+    }
+
+    private func viewModeButton(_ symbol: String, label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).frame(width: 38, height: 32)
+                .background(isSelected ? Color.primary.opacity(0.12) : Color.clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func deviceButton(_ device: Device, compact: Bool) -> some View {
+        Button {
+            selectDevice(device.id)
+            if error == nil {
+                if password.isEmpty { error = "No saved password. Edit this device to add one." }
+                else { requestConnection() }
+            }
+        } label: {
+            Group {
+                if compact {
+                    HStack(spacing: 16) {
+                        Image(systemName: "wifi.router").font(.title2).foregroundStyle(.tint)
+                        Text(device.name).font(.headline).lineLimit(1)
+                        Spacer()
+                        Text(device.address).foregroundStyle(.secondary).lineLimit(1)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Image(systemName: "wifi.router").font(.title2).foregroundStyle(.tint)
+                        Text(device.name).font(.headline).lineLimit(1)
+                        Text(device.address).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }.frame(maxWidth: .infinity, minHeight: 100, alignment: .leading)
+                }
+            }
+            .padding(18)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .disabled(loading)
+        .contextMenu {
+            Button("Edit") { selectDevice(device.id); showingEditor = true }
+            Button("Delete", role: .destructive) { selectedID = device.id; confirmDelete = true }
+        }
+    }
+
+    private func selectDevice(_ id: UUID?) {
+        client = nil
+        token = nil
+        overview = nil
+        error = nil
+        guard let id else { newDevice(); return }
+        guard let device = devices.first(where: { $0.id == id }) else { return }
+        selectedID = id
+        name = device.name
+        address = device.address
+        username = device.username
+        password = ""
+        do { password = try store.password(for: id) ?? "" }
+        catch { self.error = "Could not read password: \(error.localizedDescription)" }
+    }
+
+    private func newDevice() {
+        selectedID = nil
+        name = ""
+        address = "https://192.168.1.1"
+        username = "root"
+        password = ""
+        client = nil
+        token = nil
+        overview = nil
+        error = nil
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !username.isEmpty && !password.isEmpty
+    }
+
+    private func saveDevice(connect: Bool = false) {
+        do {
+            _ = try RPCClient(address: address)
+            let device = Device(id: selectedID ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines), address: address.trimmingCharacters(in: .whitespacesAndNewlines), username: username)
+            try store.savePassword(password, for: device.id)
+            var updated = devices
+            if let index = updated.firstIndex(where: { $0.id == device.id }) {
+                updated[index] = device
+            } else {
+                updated.append(device)
+            }
+            try store.save(updated)
+            devices = updated
+            selectedID = device.id
+            error = nil
+            connectAfterSave = connect
+            showingEditor = false
+        } catch { self.error = "Could not save device: \(error.localizedDescription)" }
+    }
+
+    private func deleteDevice() {
+        guard let id = selectedID else { return }
+        do {
+            try store.deletePassword(for: id)
+            let updated = devices.filter { $0.id != id }
+            try store.save(updated)
+            devices = updated
+            newDevice()
+        } catch { self.error = "Could not delete device: \(error.localizedDescription)" }
+    }
+
+    private func resolveCertificate(_ approved: Bool) {
+        let decision = certificateDecision
+        certificateDecision = nil
+        certificateWarning = nil
+        decision?.resume(returning: approved)
+    }
+
+    private func requestConnection() {
+        guard let components = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = components.scheme?.lowercased() else {
+            error = RPCError.invalidAddress.localizedDescription
+            return
+        }
+        if scheme == "http" {
+            confirmHTTP = true
+        } else {
+            Task { await connect() }
+        }
+    }
+
+    private func connect() async {
+        loading = true
+        defer { loading = false }
+        error = nil
+        client = nil
+        token = nil
+        overview = nil
+        do {
+            let delegate = CertificateTrustDelegate { warning in
+                await withCheckedContinuation { continuation in
+                    certificateDecision = continuation
+                    certificateWarning = warning
+                }
+            }
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            let newClient = try RPCClient(address: address, session: session)
+            let newToken = try await newClient.login(username: username, password: password)
+            let newOverview = try await newClient.overview(token: newToken)
+            client = newClient
+            token = newToken
+            section = .overview
+            overview = newOverview
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func finishPendingChange(keep: Bool) async {
+        guard let client, let token else { return }
+        pendingBusy = true
+        defer { pendingBusy = false }
+        error = nil
+        do {
+            if keep { try await client.confirmChanges(token: token) }
+            else { try await client.rollbackChanges(token: token) }
+            pendingDeadline = nil
+            pendingNotice = keep ? "Configuration changes confirmed." : "Configuration changes reverted."
+            do { overview = try await client.overview(token: token) }
+            catch { self.error = "The change completed, but the router could not be refreshed: \(error.localizedDescription)" }
+        } catch {
+            self.error = "Could not \(keep ? "confirm" : "revert") the change: \(error.localizedDescription)"
+        }
+    }
+
+    private func changeInterface(_ interface: NetworkInterface) async {
+        guard let client, let token else { return }
+        loading = true
+        defer { loading = false }
+        error = nil
+        do {
+            try await client.setInterface(token: token, name: interface.name, up: !interface.isUp)
+            overview = try await client.overview(token: token)
+        } catch {
+            self.error = "Could not complete or verify the interface action: \(error.localizedDescription)"
+        }
+    }
+
+    private func refresh() async {
+        guard let client, let token else { return }
+        loading = true
+        defer { loading = false }
+        error = nil
+        do { overview = try await client.overview(token: token) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func uptime(_ seconds: TimeInterval) -> String {
+        let hours = Int(seconds) / 3600
+        return "\(hours / 24) days \(hours % 24) hours"
+    }
+}
