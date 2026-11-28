@@ -10,6 +10,12 @@ struct OWRTMacApp: App {
             ContentView()
                 .environment(\.locale, Locale(identifier: language))
                 .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
+                .onAppear {
+                    if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+                       let icon = NSImage(contentsOf: url) {
+                        NSApplication.shared.applicationIconImage = icon
+                    }
+                }
         }
             .windowResizability(.contentMinSize)
         Settings { AppSettingsView().environment(\.locale, Locale(identifier: language)) }

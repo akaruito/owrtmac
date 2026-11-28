@@ -95,7 +95,8 @@ private struct CertificateSettingsView: View {
 private struct AboutSettingsView: View {
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: "wifi.router").font(.system(size: 44)).foregroundStyle(.tint)
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable().interpolation(.high).frame(width: 80, height: 80)
             Text("OWRTMac").font(.title.bold())
             if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
