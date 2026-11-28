@@ -9,17 +9,8 @@ mkdir -p "$app_dir/Contents/MacOS"
 mkdir -p "$app_dir/Contents/Resources"
 cp "$binary_dir/OWRTMac" "$app_dir/Contents/MacOS/OWRTMac"
 ditto "$binary_dir/SwiftTerm_SwiftTerm.bundle" "$app_dir/Contents/Resources/SwiftTerm_SwiftTerm.bundle"
-cat > "$app_dir/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key><string>OWRTMac</string>
-    <key>CFBundleIdentifier</key><string>com.owrtmac.app</string>
-    <key>CFBundleName</key><string>OWRTMac</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>NSHighResolutionCapable</key><true/>
-</dict>
-</plist>
-PLIST
+cp Resources/Info.plist "$app_dir/Contents/Info.plist"
+cp Resources/Credits.rtf "$app_dir/Contents/Resources/Credits.rtf"
+mkdir -p "$app_dir/Contents/Resources/ru.lproj"
+cp Resources/ru.lproj/Localizable.strings "$app_dir/Contents/Resources/ru.lproj/Localizable.strings"
 open "$app_dir"

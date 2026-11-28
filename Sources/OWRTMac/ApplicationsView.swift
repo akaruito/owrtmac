@@ -12,8 +12,21 @@ struct ApplicationsView: View {
     @State private var loading = false
     @State private var loaded = false
     @State private var error: String?
-    @State private var selected: LuCIApplication?
-    @State private var configurationApp: LuCIApplication?
+    @State private var activeSheet: ApplicationSheet?
+
+    private enum ApplicationSheet: Identifiable {
+        case native(LuCIApplication)
+        case configuration(LuCIApplication)
+        case service(LuCIApplication)
+
+        var id: String {
+            switch self {
+            case .native(let app): "native/\(app.id)"
+            case .configuration(let app): "configuration/\(app.id)"
+            case .service(let app): "service/\(app.id)"
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -42,9 +55,10 @@ struct ApplicationsView: View {
                         }
                         Spacer()
                         if application.id == "services/upnp" || application.id == "network/sqm" {
-                            Button("Open") { selected = application }
+                            Button("Open") { activeSheet = .native(application) }
                         }
-                        Button("Configuration…") { configurationApp = application }
+                        Button("Configuration…") { activeSheet = .configuration(application) }
+                        Button("Service…") { activeSheet = .service(application) }
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -57,15 +71,19 @@ struct ApplicationsView: View {
             }
         }
         .task { await load() }
-        .sheet(item: $selected) { application in
-            if application.id == "services/upnp" {
-                UPnPView(client: client, token: token, readOnly: application.readOnly, deadline: $deadline)
-            } else if application.id == "network/sqm" {
-                SQMView(client: client, token: token, readOnly: application.readOnly, deadline: $deadline)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .native(let application):
+                if application.id == "services/upnp" {
+                    UPnPView(client: client, token: token, readOnly: application.readOnly, deadline: $deadline)
+                } else if application.id == "network/sqm" {
+                    SQMView(client: client, token: token, readOnly: application.readOnly, deadline: $deadline)
+                }
+            case .configuration(let application):
+                UCIConfigurationView(client: client, token: token, application: application, deadline: $deadline)
+            case .service(let application):
+                ApplicationServiceView(client: client, token: token, application: application, hasPendingChange: deadline != nil)
             }
-        }
-        .sheet(item: $configurationApp) { application in
-            UCIConfigurationView(client: client, token: token, application: application, deadline: $deadline)
         }
     }
 

@@ -11,6 +11,15 @@ struct LuCIApplication: Identifiable, Equatable {
     let readOnly: Bool
     let order: Int
 
+    var configurationSuggestion: String? {
+        let prefix = category.rawValue + "/"
+        guard id.hasPrefix(prefix) else { return nil }
+        let name = String(id.dropFirst(prefix.count))
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        guard !name.isEmpty, name.utf8.count <= 255, name.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return name
+    }
+
     static func parseMenu(_ data: Data) throws -> [LuCIApplication] {
         let root = try JSONDecoder().decode(MenuNode.self, from: data)
         guard let admin = root.children?["admin"] else { throw RPCError.invalidResponse }

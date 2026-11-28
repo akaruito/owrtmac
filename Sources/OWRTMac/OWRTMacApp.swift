@@ -3,9 +3,16 @@ import AppKit
 
 @main
 struct OWRTMacApp: App {
+    @AppStorage("appearance") private var appearance = "system"
+    @AppStorage("appLanguage") private var language = "en"
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            ContentView()
+                .environment(\.locale, Locale(identifier: language))
+                .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
+        }
             .windowResizability(.contentMinSize)
+        Settings { AppSettingsView().environment(\.locale, Locale(identifier: language)) }
     }
 }
 
@@ -13,6 +20,7 @@ private enum RouterSection: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case interfaces = "Interfaces"
     case leases = "DHCP Leases"
+    case dhcpServers = "DHCP Servers"
     case wireless = "Wireless"
     case diagnostics = "Diagnostics"
     case networkApps = "Network Apps"
@@ -33,11 +41,23 @@ private enum RouterSection: String, CaseIterable, Identifiable {
     case wireguard = "WireGuard"
 
     var id: Self { self }
+    var configuration: String? {
+        switch self {
+        case .settings: "system"
+        case .ssh: "dropbear"
+        case .interfaces, .wireguard: "network"
+        case .wireless: "wireless"
+        case .firewall: "firewall"
+        case .leases, .dhcpServers: "dhcp"
+        default: nil
+        }
+    }
     var symbol: String {
         switch self {
         case .overview: "gauge.with.dots.needle.33percent"
         case .interfaces: "network"
         case .leases: "person.2"
+        case .dhcpServers: "server.rack"
         case .wireless: "wifi"
         case .diagnostics: "stethoscope"
         case .networkApps: "square.stack.3d.up"
@@ -80,6 +100,23 @@ private struct ToolbarSurface: ViewModifier {
     }
 }
 
+@available(macOS 14, *)
+private struct SettingsToolbarButton: View {
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button { openSettings() } label: {
+            Image(systemName: "gearshape")
+                .frame(width: 38, height: 38)
+                .contentShape(Circle())
+                .modifier(ToolbarSurface())
+        }
+        .buttonStyle(.plain)
+        .help("Settings")
+        .accessibilityLabel("Settings")
+    }
+}
+
 struct ContentView: View {
     private let store = DeviceStore()
     @State private var devices: [Device] = []
@@ -87,12 +124,14 @@ struct ContentView: View {
     @State private var searchText = ""
     @AppStorage("deviceListView") private var listView = false
     @AppStorage("deviceSortDescending") private var sortDescending = false
+    @AppStorage("blockHTTPConnections") private var blockHTTPConnections = false
     @State private var selectedID: UUID?
     @State private var name = ""
     @State private var confirmDelete = false
     @State private var confirmHTTP = false
     @State private var pendingInterface: NetworkInterface?
     @State private var showingEditor = false
+    @State private var showingConfiguration = false
     @State private var connectAfterSave = false
     @State private var address = "https://192.168.1.1"
     @State private var username = "root"
@@ -114,29 +153,47 @@ struct ContentView: View {
     var body: some View {
         navigationContainer {
         VStack(alignment: .leading, spacing: 0) {
+            if overview == nil || section.configuration != nil || loading {
             HStack {
-                if overview != nil {
-                    Button { sshSession.reset(); overview = nil; client = nil; token = nil } label: {
-                        Label("Devices", systemImage: "chevron.left")
-                    }
-                    .disabled(loading || pendingDeadline != nil || pendingBusy)
-                } else {
+                if overview == nil {
                     Text("Devices").font(.largeTitle.bold())
                 }
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
+                if overview != nil, section.configuration != nil {
+                    Button("Advanced Configuration…") { showingConfiguration = true }
+                        .disabled(loading || pendingDeadline != nil || pendingBusy)
+                }
                 if overview == nil {
                     Button {
                         newDevice()
                         showingEditor = true
                     } label: {
-                        Image(systemName: "plus").frame(width: 38, height: 38)
+                        Image(systemName: "plus")
+                            .frame(width: 38, height: 38)
+                            .contentShape(Circle())
+                            .modifier(ToolbarSurface())
                     }
                     .buttonStyle(.plain)
-                    .modifier(ToolbarSurface())
                     .help("Add device")
                     .accessibilityLabel("Add device")
                     .disabled(loading)
+
+                    if #available(macOS 14, *) {
+                        SettingsToolbarButton()
+                    } else {
+                        Button {
+                            NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .frame(width: 38, height: 38)
+                                .contentShape(Circle())
+                                .modifier(ToolbarSurface())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Settings")
+                        .accessibilityLabel("Settings")
+                    }
 
                     HStack(spacing: 0) {
                         viewModeButton("square.grid.2x2", label: "Grid view", isSelected: !listView) { listView = false }
@@ -168,6 +225,7 @@ struct ContentView: View {
             }
             .modifier(ToolbarGlassContainer())
             .padding(24)
+            }
 
             if let deadline = pendingDeadline {
                 GroupBox {
@@ -215,13 +273,15 @@ struct ContentView: View {
                             } else if section == .wireless, let client, let token {
                                 WirelessView(client: client, token: token, deadline: $pendingDeadline)
                             } else if section == .packages, let client, let token {
-                                PackagesView(client: client, token: token)
+                                PackagesView(client: client, token: token, hasPendingChange: pendingDeadline != nil)
                             } else if section == .processes, let client, let token {
                                 ProcessesView(client: client, token: token)
                             } else if section == .logs, let client, let token {
                                 LogsView(client: client, token: token)
                             } else if section == .leases, let client, let token {
                                 DHCPLeasesView(client: client, token: token, deadline: $pendingDeadline)
+                            } else if section == .dhcpServers, let client, let token {
+                                DHCPPoolsView(client: client, token: token, deadline: $pendingDeadline)
                             } else if section == .wireguard, let client, let token {
                                 WireGuardView(client: client, token: token,
                                               interfaces: overview.interfaces.filter { $0.protocolName == "wireguard" },
@@ -235,7 +295,7 @@ struct ContentView: View {
                             } else {
                             HStack {
                                 VStack(alignment: .leading) {
-                                    Text(section.rawValue).font(.largeTitle.bold())
+                                    Text(LocalizedStringKey(section.rawValue)).font(.largeTitle.bold())
                                     Text(overview.model).foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -323,6 +383,12 @@ struct ContentView: View {
         }
         }
         .frame(minWidth: 650, minHeight: 450)
+        .sheet(isPresented: $showingConfiguration) {
+            if let client, let token, let configuration = section.configuration {
+                UCIConfigurationView(client: client, token: token, title: section.rawValue,
+                                     configuration: configuration, deadline: $pendingDeadline)
+            }
+        }
         .sheet(isPresented: $showingEditor, onDismiss: {
             if connectAfterSave { connectAfterSave = false; requestConnection() }
         }) {
@@ -408,40 +474,59 @@ struct ContentView: View {
             NavigationSplitView {
                 List(selection: $section) {
                     Section(overview.hostname) {
-                        Label(RouterSection.overview.rawValue, systemImage: RouterSection.overview.symbol).tag(RouterSection.overview)
+                        Label(LocalizedStringKey(RouterSection.overview.rawValue), systemImage: RouterSection.overview.symbol).tag(RouterSection.overview)
                     }
                     Section("System") {
-                        Label(RouterSection.settings.rawValue, systemImage: RouterSection.settings.symbol).tag(RouterSection.settings)
-                        Label(RouterSection.startup.rawValue, systemImage: RouterSection.startup.symbol).tag(RouterSection.startup)
-                        Label(RouterSection.ssh.rawValue, systemImage: RouterSection.ssh.symbol).tag(RouterSection.ssh)
-                        Label(RouterSection.terminal.rawValue, systemImage: RouterSection.terminal.symbol).tag(RouterSection.terminal)
-                        Label(RouterSection.scheduledTasks.rawValue, systemImage: RouterSection.scheduledTasks.symbol).tag(RouterSection.scheduledTasks)
-                        Label(RouterSection.logs.rawValue, systemImage: RouterSection.logs.symbol).tag(RouterSection.logs)
-                        Label(RouterSection.processes.rawValue, systemImage: RouterSection.processes.symbol).tag(RouterSection.processes)
-                        Label(RouterSection.packages.rawValue, systemImage: RouterSection.packages.symbol).tag(RouterSection.packages)
-                        Label(RouterSection.reboot.rawValue, systemImage: RouterSection.reboot.symbol).tag(RouterSection.reboot)
+                        Label(LocalizedStringKey(RouterSection.settings.rawValue), systemImage: RouterSection.settings.symbol).tag(RouterSection.settings)
+                        Label(LocalizedStringKey(RouterSection.startup.rawValue), systemImage: RouterSection.startup.symbol).tag(RouterSection.startup)
+                        Label(LocalizedStringKey(RouterSection.ssh.rawValue), systemImage: RouterSection.ssh.symbol).tag(RouterSection.ssh)
+                        Label(LocalizedStringKey(RouterSection.terminal.rawValue), systemImage: RouterSection.terminal.symbol).tag(RouterSection.terminal)
+                        Label(LocalizedStringKey(RouterSection.scheduledTasks.rawValue), systemImage: RouterSection.scheduledTasks.symbol).tag(RouterSection.scheduledTasks)
+                        Label(LocalizedStringKey(RouterSection.logs.rawValue), systemImage: RouterSection.logs.symbol).tag(RouterSection.logs)
+                        Label(LocalizedStringKey(RouterSection.processes.rawValue), systemImage: RouterSection.processes.symbol).tag(RouterSection.processes)
+                        Label(LocalizedStringKey(RouterSection.packages.rawValue), systemImage: RouterSection.packages.symbol).tag(RouterSection.packages)
+                        Label(LocalizedStringKey(RouterSection.reboot.rawValue), systemImage: RouterSection.reboot.symbol).tag(RouterSection.reboot)
                     }
                     Section("Services") {
-                        Label(RouterSection.services.rawValue, systemImage: RouterSection.services.symbol).tag(RouterSection.services)
+                        Label(LocalizedStringKey(RouterSection.services.rawValue), systemImage: RouterSection.services.symbol).tag(RouterSection.services)
                     }
                     Section("Network") {
-                        Label(RouterSection.interfaces.rawValue, systemImage: RouterSection.interfaces.symbol).tag(RouterSection.interfaces)
-                        Label(RouterSection.wireless.rawValue, systemImage: RouterSection.wireless.symbol).tag(RouterSection.wireless)
-                        Label(RouterSection.diagnostics.rawValue, systemImage: RouterSection.diagnostics.symbol).tag(RouterSection.diagnostics)
-                        Label(RouterSection.firewall.rawValue, systemImage: RouterSection.firewall.symbol).tag(RouterSection.firewall)
-                        Label(RouterSection.networkApps.rawValue, systemImage: RouterSection.networkApps.symbol).tag(RouterSection.networkApps)
-                        Label(RouterSection.leases.rawValue, systemImage: RouterSection.leases.symbol).tag(RouterSection.leases)
+                        Label(LocalizedStringKey(RouterSection.interfaces.rawValue), systemImage: RouterSection.interfaces.symbol).tag(RouterSection.interfaces)
+                        Label(LocalizedStringKey(RouterSection.wireless.rawValue), systemImage: RouterSection.wireless.symbol).tag(RouterSection.wireless)
+                        Label(LocalizedStringKey(RouterSection.diagnostics.rawValue), systemImage: RouterSection.diagnostics.symbol).tag(RouterSection.diagnostics)
+                        Label(LocalizedStringKey(RouterSection.firewall.rawValue), systemImage: RouterSection.firewall.symbol).tag(RouterSection.firewall)
+                        Label(LocalizedStringKey(RouterSection.networkApps.rawValue), systemImage: RouterSection.networkApps.symbol).tag(RouterSection.networkApps)
+                        Label(LocalizedStringKey(RouterSection.leases.rawValue), systemImage: RouterSection.leases.symbol).tag(RouterSection.leases)
+                        Label(LocalizedStringKey(RouterSection.dhcpServers.rawValue), systemImage: RouterSection.dhcpServers.symbol).tag(RouterSection.dhcpServers)
                     }
                     Section("VPN") {
-                        Label(RouterSection.wireguard.rawValue, systemImage: RouterSection.wireguard.symbol).tag(RouterSection.wireguard)
-                        Label(RouterSection.vpn.rawValue, systemImage: RouterSection.vpn.symbol).tag(RouterSection.vpn)
+                        Label(LocalizedStringKey(RouterSection.wireguard.rawValue), systemImage: RouterSection.wireguard.symbol).tag(RouterSection.wireguard)
+                        Label(LocalizedStringKey(RouterSection.vpn.rawValue), systemImage: RouterSection.vpn.symbol).tag(RouterSection.vpn)
                     }
                     Section("Statistics") {
-                        Label(RouterSection.resources.rawValue, systemImage: RouterSection.resources.symbol).tag(RouterSection.resources)
-                        Label(RouterSection.traffic.rawValue, systemImage: RouterSection.traffic.symbol).tag(RouterSection.traffic)
+                        Label(LocalizedStringKey(RouterSection.resources.rawValue), systemImage: RouterSection.resources.symbol).tag(RouterSection.resources)
+                        Label(LocalizedStringKey(RouterSection.traffic.rawValue), systemImage: RouterSection.traffic.symbol).tag(RouterSection.traffic)
                     }
                 }
                 .listStyle(.sidebar)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 0) {
+                        Divider()
+                        Button {
+                            sshSession.reset()
+                            self.overview = nil
+                            client = nil
+                            token = nil
+                        } label: {
+                            Label("Disconnect", systemImage: "rectangle.portrait.and.arrow.right")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(loading || pendingDeadline != nil || pendingBusy)
+                        .padding(12)
+                    }
+                    .background(.regularMaterial)
+                }
                 .navigationSplitViewColumnWidth(min: 160, ideal: 200)
             } detail: {
                 content()
@@ -587,13 +672,22 @@ struct ContentView: View {
             return
         }
         if scheme == "http" {
-            confirmHTTP = true
+            if blockHTTPConnections {
+                error = "HTTP connections are blocked in Settings. Use HTTPS or change the Security setting."
+            } else {
+                confirmHTTP = true
+            }
         } else {
             Task { await connect() }
         }
     }
 
     private func connect() async {
+        if blockHTTPConnections,
+           URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines))?.scheme?.lowercased() == "http" {
+            error = "HTTP connections are blocked in Settings. Use HTTPS or change the Security setting."
+            return
+        }
         loading = true
         defer { loading = false }
         error = nil

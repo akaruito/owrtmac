@@ -194,7 +194,34 @@ struct SQMQueue: Identifiable, Equatable {
 struct InstalledPackage: Identifiable {
     let name: String
     let version: String
-    var id: String { name }
+    var id: String { "\(name)\0\(version)" }
+}
+
+enum PackageBackend: Equatable {
+    case packageManager, opkg, rpcSys
+
+    var executable: String? {
+        switch self {
+        case .packageManager: "/usr/libexec/package-manager-call"
+        case .opkg: "/usr/libexec/opkg-call"
+        case .rpcSys: nil
+        }
+    }
+}
+
+struct PackageInventory {
+    let packages: [InstalledPackage]
+    let backend: PackageBackend
+}
+
+enum PackageAction: String {
+    case install, remove, update, upgrade
+}
+
+struct PackageActionResult {
+    let code: Int
+    let stdout: String
+    let stderr: String
 }
 
 struct CrontabSnapshot: Equatable {
@@ -219,6 +246,11 @@ struct UCISection: Identifiable, Equatable {
     let index: Int
     let options: [UCIOption]
     let revision: String
+
+    func string(_ name: String) -> String? {
+        guard let option = options.first(where: { $0.name == name }), case .string(let value) = option.value else { return nil }
+        return value
+    }
 
     static func parse(id: String, values: [String: Any]) throws -> UCISection {
         guard let type = values[".type"] as? String else { throw RPCError.invalidResponse }
@@ -470,9 +502,18 @@ struct RPCClient {
     }
 
     func deviceCounters(token: String) async throws -> [DeviceCounters] {
-        let result = try await call(token: token, object: "network.device", method: "status")
+        let result: [String: Any]
+        do {
+            result = try await call(token: token, object: "luci-rpc", method: "getNetworkDevices")
+        } catch let error as RPCError {
+            switch error {
+            case .accessDenied, .rpc(3), .rpc(4), .rpc(5):
+                result = try await call(token: token, object: "network.device", method: "status")
+            default: throw error
+            }
+        }
         return result.compactMap { name, item in
-            guard let device = item as? [String: Any], let stats = device["statistics"] as? [String: Any],
+            guard let device = item as? [String: Any], let stats = (device["stats"] ?? device["statistics"]) as? [String: Any],
                   let received = stats["rx_bytes"] as? UInt64, let transmitted = stats["tx_bytes"] as? UInt64 else { return nil }
             return DeviceCounters(name: name, received: received, transmitted: transmitted)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -666,25 +707,59 @@ struct RPCClient {
     }
 
     func stageStaticLease(token: String, address: String, mac: String) async throws {
-        var parsedAddress = in_addr()
-        let validMAC = mac.range(of: "^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$", options: .regularExpression) != nil
-        guard validMAC, address.withCString({ inet_pton(AF_INET, $0, &parsedAddress) }) == 1 else {
-            throw RPCError.server("The lease does not contain a valid IPv4 address and MAC address.")
-        }
         let active = try await dhcpLeases(token: token)
         guard active.contains(where: { !$0.isIPv6 && $0.addresses.contains(address) && $0.identifier?.caseInsensitiveCompare(mac) == .orderedSame && $0.expiry != .expired }) else {
             throw RPCError.server("The lease changed or expired. Refresh the list and try again.")
         }
+        try await stageNewStaticLease(token: token, address: address, mac: mac, hostname: "")
+    }
+
+    func stageNewStaticLease(token: String, address: String, mac: String, hostname: String) async throws {
+        try Self.validateStaticLease(address: address, mac: mac, hostname: hostname)
         try await ensureNoStagedChanges(token: token)
-        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": "dhcp", "type": "host"])
-        guard let hosts = result["values"] as? [String: [String: Any]] else { throw RPCError.invalidResponse }
-        for host in hosts.values {
-            let macs = (host["mac"] as? [String]) ?? (host["mac"] as? String).map { $0.split(whereSeparator: \.isWhitespace).map(String.init) } ?? []
-            if macs.contains(where: { $0.caseInsensitiveCompare(mac) == .orderedSame }) || (host["ip"] as? String) == address {
+        let hosts = try await staticLeases(token: token)
+        try Self.checkStaticLeaseConflicts(hosts, excluding: nil, address: address, mac: mac)
+        var values: [String: Any] = ["mac": [mac.uppercased()], "ip": address]
+        if !hostname.isEmpty { values["name"] = hostname }
+        _ = try await call(token: token, object: "uci", method: "add", arguments: ["config": "dhcp", "type": "host", "values": values])
+    }
+
+    func stageStaticLeaseEdit(token: String, original: StaticLease, address: String, mac: String, hostname: String) async throws {
+        guard original.macs.count == 1, original.ip != nil else {
+            throw RPCError.server("This reservation cannot be edited using the IPv4 lease editor.")
+        }
+        try Self.validateStaticLease(address: address, mac: mac, hostname: hostname)
+        try await ensureNoStagedChanges(token: token)
+        let hosts = try await staticLeases(token: token)
+        guard hosts.contains(original) else { throw RPCError.server("The static lease changed or was removed. Refresh the list and try again.") }
+        try Self.checkStaticLeaseConflicts(hosts, excluding: original.id, address: address, mac: mac)
+        var values: [String: Any] = [:]
+        if address != original.ip { values["ip"] = address }
+        if mac.caseInsensitiveCompare(original.macs[0]) != .orderedSame { values["mac"] = [mac.uppercased()] }
+        if hostname != (original.hostname ?? "") { values["name"] = hostname }
+        guard !values.isEmpty else { return }
+        _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": "dhcp", "section": original.id, "values": values])
+    }
+
+    private static func validateStaticLease(address: String, mac: String, hostname: String) throws {
+        var parsedAddress = in_addr()
+        let validMAC = mac.range(of: "^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$", options: .regularExpression) != nil
+        guard validMAC, address.withCString({ inet_pton(AF_INET, $0, &parsedAddress) }) == 1 else {
+            throw RPCError.server("Enter a valid IPv4 address and MAC address.")
+        }
+        let labels = hostname.split(separator: ".", omittingEmptySubsequences: false)
+        guard hostname.isEmpty || (hostname.utf8.count <= 253 && labels.allSatisfy({ label in
+            !label.isEmpty && label.utf8.count <= 63 && label.first != "-" && label.last != "-" &&
+            label.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }
+        })) else { throw RPCError.server("Enter a valid hostname.") }
+    }
+
+    private static func checkStaticLeaseConflicts(_ hosts: [StaticLease], excluding section: String?, address: String, mac: String) throws {
+        for host in hosts where host.id != section {
+            if host.macs.contains(where: { $0.caseInsensitiveCompare(mac) == .orderedSame }) || host.ip == address {
                 throw RPCError.server("A static lease already uses this MAC address or IP address.")
             }
         }
-        _ = try await call(token: token, object: "uci", method: "add", arguments: ["config": "dhcp", "type": "host", "values": ["mac": [mac.uppercased()], "ip": address]])
     }
 
     func setInterface(token: String, name: String, up: Bool) async throws {
@@ -841,16 +916,18 @@ struct RPCClient {
         _ = try await call(token: token, object: "uci", method: "rollback")
     }
 
-    private func cgiRequest(token: String, endpoint: String, field: String, value: String) async throws -> Data {
+    private func cgiRequest(token: String, endpoint: String, field: String, value: String, expectedMIMEType: String? = nil, timeout: TimeInterval = 60) async throws -> Data {
         var fields = URLComponents()
         fields.queryItems = [URLQueryItem(name: "sessionid", value: token), URLQueryItem(name: field, value: value)]
         var request = URLRequest(url: baseURL.appendingPathComponent("cgi-bin/\(endpoint)"))
+        request.timeoutInterval = timeout
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = fields.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw RPCError.invalidResponse }
         guard http.statusCode == 200 else { throw RPCError.server("Request failed (HTTP \(http.statusCode)). Check cgi-io and access permissions.") }
+        if let expectedMIMEType, http.mimeType?.lowercased() != expectedMIMEType { throw RPCError.invalidResponse }
         return data
     }
 
@@ -861,27 +938,94 @@ struct RPCClient {
     }
 
     func uciSections(token: String, config: String) async throws -> [UCISection] {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        guard !config.isEmpty, config.utf8.count <= 255, config.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw RPCError.server("Enter a valid UCI configuration name.")
+        }
         let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": config])
         guard let values = result["values"] as? [String: [String: Any]] else { throw RPCError.invalidResponse }
         return try values.map { try UCISection.parse(id: $0.key, values: $0.value) }
             .sorted { $0.index == $1.index ? $0.id < $1.id : $0.index < $1.index }
     }
 
+    func stageDHCPPool(token: String, original: UCISection, enabled: Bool, dynamic: Bool,
+                       start: String, limit: String, leaseTime: String) async throws {
+        guard original.type == "dhcp" else { throw RPCError.invalidResponse }
+        var values: [String: String] = [:]
+        if enabled != (original.string("ignore") != "1") { values["ignore"] = enabled ? "0" : "1" }
+        if dynamic != (original.string("dynamicdhcp") != "0") { values["dynamicdhcp"] = dynamic ? "1" : "0" }
+        if start != (original.string("start") ?? "") {
+            var ip = in_addr()
+            guard UInt32(start) != nil || start.withCString({ inet_pton(AF_INET, $0, &ip) }) == 1 else {
+                throw RPCError.server("Enter a valid pool start offset or IPv4 address.")
+            }
+            values["start"] = start
+        }
+        if limit != (original.string("limit") ?? "") {
+            guard let number = UInt32(limit), number > 0 else { throw RPCError.server("Enter a valid pool size greater than zero.") }
+            values["limit"] = limit
+        }
+        if leaseTime != (original.string("leasetime") ?? "") {
+            guard leaseTime.range(of: "^([0-9]+[smhdwSMHDW]?|infinite|deprecated)$", options: .regularExpression) != nil else {
+                throw RPCError.server("Enter a lease time such as 12h or infinite.")
+            }
+            values["leasetime"] = leaseTime
+        }
+        guard !values.isEmpty else { return }
+        try await ensureNoStagedChanges(token: token)
+        let current = try await uciSections(token: token, config: "dhcp")
+        guard current.contains(where: { $0.id == original.id && $0.revision == original.revision }) else {
+            throw RPCError.server("The DHCP pool changed or was removed. Refresh and try again.")
+        }
+        _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": "dhcp", "section": original.id, "values": values])
+    }
+
+    func stageNewDHCPPool(token: String, interface: String) async throws {
+        let interfaces = try await uciSections(token: token, config: "network")
+        guard interfaces.contains(where: { $0.type == "interface" && $0.id == interface }) else {
+            throw RPCError.server("The network interface no longer exists. Refresh and try again.")
+        }
+        try await ensureNoStagedChanges(token: token)
+        let sections = try await uciSections(token: token, config: "dhcp")
+        guard !sections.contains(where: { $0.type == "dhcp" && $0.string("interface") == interface }) else {
+            throw RPCError.server("A DHCP server is already configured for this interface.")
+        }
+        _ = try await call(token: token, object: "uci", method: "add", arguments: ["config": "dhcp", "type": "dhcp", "values": ["interface": interface, "ignore": "1"]])
+    }
+
+    func stageNewUCISection(token: String, config: String, original: [UCISection], type: String, name: String?) async throws {
+        let typeCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        let nameCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+        guard !type.isEmpty, type.utf8.count <= 255, type.unicodeScalars.allSatisfy({ typeCharacters.contains($0) }),
+              name.map({ !$0.isEmpty && $0.utf8.count <= 255 && $0.unicodeScalars.allSatisfy({ nameCharacters.contains($0) }) }) ?? true else {
+            throw RPCError.server("Enter a valid section type and name.")
+        }
+        let current = try await uciSections(token: token, config: config)
+        guard current == original else { throw RPCError.server("The configuration changed on the router. Reload it before adding a section.") }
+        if let name, current.contains(where: { $0.id == name }) { throw RPCError.server("A section with this name already exists.") }
+        try await ensureNoStagedChanges(token: token)
+        var arguments: [String: Any] = ["config": config, "type": type]
+        if let name { arguments["name"] = name }
+        _ = try await call(token: token, object: "uci", method: "add", arguments: arguments)
+    }
+
+    func stageRemoveUCISection(token: String, config: String, section: UCISection) async throws {
+        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": config, "section": section.id])
+        guard let values = result["values"] as? [String: Any],
+              try UCISection.parse(id: section.id, values: values).revision == section.revision else {
+            throw RPCError.server("The section changed on the router. Reload it before removing it.")
+        }
+        try await ensureNoStagedChanges(token: token)
+        _ = try await call(token: token, object: "uci", method: "delete", arguments: ["config": config, "section": section.id])
+    }
+
     func stageUCIOption(token: String, config: String, section: UCISection, option: UCIOption, updated: UCIOptionValue) async throws {
         guard section.options.contains(option), !option.name.hasPrefix(".") else { throw RPCError.invalidResponse }
-        let value: Any
         switch (option.value, updated) {
-        case (.string, .string(let text)):
-            guard text.utf8.count <= 65_536, !text.contains("\0") else { throw RPCError.server("The value is too large or contains a null character.") }
-            value = text
-        case (.list, .list(let entries)):
-            guard !entries.isEmpty, entries.count <= 1024,
-                  entries.allSatisfy({ !$0.contains("\0") && $0.utf8.count <= 4096 }) else {
-                throw RPCError.server("A list must contain between 1 and 1024 valid entries.")
-            }
-            value = entries
+        case (.string, .string), (.list, .list): break
         default: throw RPCError.invalidResponse
         }
+        let value = try encodedUCIValue(updated)
         guard updated != option.value else { return }
         let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": config, "section": section.id])
         guard let values = result["values"] as? [String: Any],
@@ -892,6 +1036,47 @@ struct RPCClient {
         _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": config, "section": section.id, "values": [option.name: value]])
     }
 
+    func stageNewUCIOption(token: String, config: String, section: UCISection, name: String, value: UCIOptionValue) async throws {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+        guard !name.isEmpty, name.utf8.count <= 255, name.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw RPCError.server("Option names may contain only letters, numbers, and underscores.")
+        }
+        let raw = try encodedUCIValue(value)
+        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": config, "section": section.id])
+        guard let values = result["values"] as? [String: Any],
+              try UCISection.parse(id: section.id, values: values).revision == section.revision else {
+            throw RPCError.server("The section changed on the router. Reload it before saving.")
+        }
+        guard values[name] == nil else { throw RPCError.server("An option with this name already exists.") }
+        try await ensureNoStagedChanges(token: token)
+        _ = try await call(token: token, object: "uci", method: "set", arguments: ["config": config, "section": section.id, "values": [name: raw]])
+    }
+
+    private func encodedUCIValue(_ value: UCIOptionValue) throws -> Any {
+        switch value {
+        case .string(let text):
+            guard text.utf8.count <= 65_536, !text.contains("\0") else { throw RPCError.server("The value is too large or contains a null character.") }
+            return text
+        case .list(let entries):
+            guard !entries.isEmpty, entries.count <= 1024,
+                  entries.allSatisfy({ !$0.contains("\0") && $0.utf8.count <= 4096 }) else {
+                throw RPCError.server("A list must contain between 1 and 1024 valid entries.")
+            }
+            return entries
+        }
+    }
+
+    func stageRemoveUCIOption(token: String, config: String, section: UCISection, option: UCIOption) async throws {
+        guard section.options.contains(option), !option.name.hasPrefix(".") else { throw RPCError.invalidResponse }
+        let result = try await call(token: token, object: "uci", method: "get", arguments: ["config": config, "section": section.id])
+        guard let values = result["values"] as? [String: Any],
+              try UCISection.parse(id: section.id, values: values).revision == section.revision else {
+            throw RPCError.server("The section changed on the router. Reload it before removing the option.")
+        }
+        try await ensureNoStagedChanges(token: token)
+        _ = try await call(token: token, object: "uci", method: "delete", arguments: ["config": config, "section": section.id, "option": option.name])
+    }
+
     func crontab(token: String) async throws -> CrontabSnapshot {
         do {
             let result = try await call(token: token, object: "file", method: "read", arguments: ["path": "/etc/crontabs/root"])
@@ -899,11 +1084,23 @@ struct RPCClient {
             guard text.utf8.count <= 65_536 else { throw RPCError.server("The scheduled tasks file is too large to edit.") }
             return CrontabSnapshot(text: text, unverifiedEmpty: false)
         } catch RPCError.rpc(5) {
-            return CrontabSnapshot(text: "", unverifiedEmpty: true)
+            let data: Data
+            do {
+                data = try await cgiRequest(token: token, endpoint: "cgi-download", field: "path", value: "/etc/crontabs/root", expectedMIMEType: "application/octet-stream")
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as URLError {
+                throw error
+            } catch {
+                return CrontabSnapshot(text: "", unverifiedEmpty: true)
+            }
+            guard data.count <= 65_536, let text = String(data: data, encoding: .utf8) else { throw RPCError.invalidResponse }
+            return CrontabSnapshot(text: text, unverifiedEmpty: false)
         }
     }
 
     func saveCrontab(token: String, original: CrontabSnapshot, updated: String) async throws {
+        guard !original.unverifiedEmpty else { throw RPCError.server("The existing scheduled tasks could not be read. Reload them before saving.") }
         guard updated.utf8.count <= 65_536, !updated.contains("\0") else {
             throw RPCError.server("The scheduled tasks file must be no larger than 64 KiB and cannot contain null characters.")
         }
@@ -1079,10 +1276,15 @@ struct RPCClient {
     }
 
     func installedPackages(token: String) async throws -> [InstalledPackage] {
-        for command in ["/usr/libexec/package-manager-call list-installed", "/usr/libexec/opkg-call list-installed"] {
+        try await packageInventory(token: token).packages
+    }
+
+    func packageInventory(token: String) async throws -> PackageInventory {
+        for backend in [PackageBackend.packageManager, .opkg] {
+            guard let executable = backend.executable else { continue }
             do {
-                let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: command)
-                return try Self.parseInstalledPackages(data)
+                let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: "\(executable) list-installed")
+                return PackageInventory(packages: try Self.parseInstalledPackages(data), backend: backend)
             } catch is CancellationError { throw CancellationError() }
             catch let error as URLError { throw error }
             catch { continue }
@@ -1090,15 +1292,49 @@ struct RPCClient {
         do {
             let result = try await call(token: token, object: "rpc-sys", method: "packagelist", arguments: ["all": true])
             guard let packages = result["packages"] as? [String: String] else { throw RPCError.invalidResponse }
-            return packages.map { InstalledPackage(name: $0.key, version: $0.value) }
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            return PackageInventory(packages: packages.map { InstalledPackage(name: $0.key, version: $0.value) }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, backend: .rpcSys)
         } catch {
             throw RPCError.server("Could not load installed packages. Check that LuCI's package manager and cgi-io are installed and this account has access.")
         }
     }
 
-    static func parseInstalledPackages(_ data: Data) throws -> [InstalledPackage] {
-        guard data.count <= 8_000_000, let text = String(data: data, encoding: .utf8) else { throw RPCError.invalidResponse }
+    func runPackageAction(token: String, backend: PackageBackend, action: PackageAction, name: String) async throws -> PackageActionResult {
+        guard let executable = backend.executable else { throw RPCError.server("The package manager is not available.") }
+        guard action != .upgrade || backend == .packageManager else {
+            throw RPCError.server("Individual package upgrades are not supported by this router's package interface.")
+        }
+        let first = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        let rest = first.union(CharacterSet(charactersIn: "+._-"))
+        let command: String
+        if action == .update {
+            guard name.isEmpty else { throw RPCError.invalidResponse }
+            command = "\(executable) update"
+        } else {
+            guard !name.isEmpty, name.utf8.count <= 255, let initial = name.unicodeScalars.first, first.contains(initial),
+                  name.unicodeScalars.allSatisfy({ rest.contains($0) }) else {
+                throw RPCError.server("Enter a valid package name.")
+            }
+            command = "\(executable) \(action.rawValue) \(name)"
+        }
+        let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: command, timeout: 300)
+        guard data.count <= 1_000_000,
+              let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = result["code"] as? Int else { throw RPCError.invalidResponse }
+        return PackageActionResult(code: code, stdout: result["stdout"] as? String ?? "", stderr: result["stderr"] as? String ?? "")
+    }
+
+    func availablePackages(token: String, backend: PackageBackend) async throws -> [InstalledPackage] {
+        guard let executable = backend.executable else { throw RPCError.server("Available packages are not supported by this router's package interface.") }
+        let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: "\(executable) list-available", timeout: 120)
+        if data.isEmpty { return [] }
+        let packages = try Self.parseInstalledPackages(data, maximumBytes: 32_000_000)
+        var seen = Set<String>()
+        return packages.filter { seen.insert($0.id).inserted }
+    }
+
+    static func parseInstalledPackages(_ data: Data, maximumBytes: Int = 8_000_000) throws -> [InstalledPackage] {
+        guard data.count <= maximumBytes, let text = String(data: data, encoding: .utf8) else { throw RPCError.invalidResponse }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("[") {
             guard let entries = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw RPCError.invalidResponse }
@@ -1180,6 +1416,12 @@ struct RPCClient {
         if let status = result["result"] as? Int, status != 0 {
             throw RPCError.server("The action failed with exit code \(status).")
         }
+    }
+
+    func runApplicationServiceAction(token: String, script: InitScript, action: InitAction) async throws {
+        let scripts = try await initScripts(token: token)
+        guard scripts.contains(script) else { throw RPCError.server("The service changed or is no longer available. Refresh and try again.") }
+        try await runInitAction(token: token, name: script.name, action: action)
     }
 
     private func call(token: String, object: String, method: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {

@@ -15,6 +15,8 @@ struct DHCPLeasesView: View {
     @State private var staticLeases: [StaticLease] = []
     @State private var staticLoaded = false
     @State private var showStatic = false
+    @State private var showNewLease = false
+    @State private var editingLease: StaticLease?
 
     private var filtered: [DHCPLease] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -34,6 +36,10 @@ struct DHCPLeasesView: View {
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
                 Button("Refresh") { Task { await load() } }.disabled(loading)
+                if showStatic {
+                    Button("Add Static Lease…") { showNewLease = true }
+                        .disabled(loading || !staticLoaded || deadline != nil)
+                }
             }
             Picker("Lease type", selection: $showStatic) {
                 Text("Active").tag(false)
@@ -56,6 +62,9 @@ struct DHCPLeasesView: View {
                             Label(lease.hostname.flatMap { $0.isEmpty ? nil : $0 } ?? "Unnamed reservation", systemImage: "pin")
                                 .font(.headline)
                             Spacer()
+                            if lease.macs.count == 1, lease.ip != nil {
+                                Button("Edit…") { editingLease = lease }.disabled(loading || deadline != nil)
+                            }
                             Button("Delete…", role: .destructive) { pendingRemoval = lease }.disabled(loading || deadline != nil)
                         }
                         LabeledContent("Address", value: lease.ip ?? "—")
@@ -93,6 +102,12 @@ struct DHCPLeasesView: View {
         .task { await load() }
         .onChange(of: showStatic) { _ in Task { await load() } }
         .onChange(of: deadline) { value in if value == nil { Task { await load() } } }
+        .sheet(isPresented: $showNewLease) {
+            StaticLeaseEditor(client: client, token: token, deadline: $deadline, original: nil)
+        }
+        .sheet(item: $editingLease) { lease in
+            StaticLeaseEditor(client: client, token: token, deadline: $deadline, original: lease)
+        }
         .alert(item: $pendingRemoval) { lease in
             Alert(title: Text("Delete static lease?"),
                   message: Text("The reservation for \(lease.ip ?? lease.hostname ?? lease.id) will be removed. Confirm within 90 seconds or the router will roll it back."),
@@ -162,6 +177,88 @@ struct DHCPLeasesView: View {
                 loaded = true
             }
             error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct StaticLeaseEditor: View {
+    let client: RPCClient
+    let token: String
+    @Binding var deadline: Date?
+    let original: StaticLease?
+    @Environment(\.dismiss) private var dismiss
+    @State private var hostname = ""
+    @State private var address = ""
+    @State private var mac = ""
+    @State private var saving = false
+    @State private var error: String?
+    @State private var confirm = false
+
+    init(client: RPCClient, token: String, deadline: Binding<Date?>, original: StaticLease?) {
+        self.client = client
+        self.token = token
+        self._deadline = deadline
+        self.original = original
+        self._hostname = State(initialValue: original?.hostname ?? "")
+        self._address = State(initialValue: original?.ip ?? "")
+        self._mac = State(initialValue: original?.macs.first ?? "")
+    }
+
+    private var unchanged: Bool {
+        guard let original else { return false }
+        return hostname.trimmingCharacters(in: .whitespacesAndNewlines) == (original.hostname ?? "") &&
+            address.trimmingCharacters(in: .whitespacesAndNewlines) == original.ip &&
+            mac.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(original.macs[0]) == .orderedSame
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(original == nil ? "Add Static Lease" : "Edit Static Lease").font(.title2.bold())
+            Text("Reserve an IPv4 address for a device's MAC address.").foregroundStyle(.secondary)
+            Form {
+                TextField("Hostname (optional)", text: $hostname)
+                TextField("IPv4 address", text: $address)
+                TextField("MAC address", text: $mac)
+            }.formStyle(.grouped)
+            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            HStack {
+                if saving { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }.disabled(saving)
+                Button("Apply…") { confirm = true }
+                    .disabled(saving || unchanged || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || mac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24).frame(width: 480)
+        .alert(original == nil ? "Create static lease?" : "Change static lease?", isPresented: $confirm) {
+            Button("Cancel", role: .cancel) { }
+            Button("Apply") { Task { await save() } }
+        } message: {
+            Text("Confirm the change within 90 seconds or the router will roll it back.")
+        }
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        error = nil
+        do {
+            let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mac = mac.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hostname = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let original {
+                try await client.stageStaticLeaseEdit(token: token, original: original, address: address, mac: mac, hostname: hostname)
+            } else {
+                try await client.stageNewStaticLease(token: token, address: address, mac: mac, hostname: hostname)
+            }
+            let limit = Date().addingTimeInterval(90)
+            do {
+                try await client.applyWithRollback(token: token, timeout: 90)
+                deadline = limit
+                dismiss()
+            } catch {
+                self.error = "Could not verify whether the change was applied: \(error.localizedDescription). It may be staged or pending rollback. Check the router before trying again."
+            }
         } catch { self.error = error.localizedDescription }
     }
 }
