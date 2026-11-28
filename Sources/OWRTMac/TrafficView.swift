@@ -10,6 +10,7 @@ private struct TrafficSample: Identifiable {
 struct TrafficView: View {
     let client: RPCClient
     let token: String
+    @AppStorage("trafficRefreshInterval") private var refreshInterval = 2
 
     @State private var counters: [DeviceCounters] = []
     @State private var selected = ""
@@ -89,7 +90,8 @@ struct TrafficView: View {
                 previousTime = nil
                 self.error = error.localizedDescription
             }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let interval = [2, 5].contains(refreshInterval) ? refreshInterval : 2
+            try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
         }
     }
 

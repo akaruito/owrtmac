@@ -19,21 +19,22 @@ struct ScheduledTasksView: View {
             TextEditor(text: $text)
                 .font(.system(.body, design: .monospaced))
                 .frame(minHeight: 300).border(.quaternary)
-                .disabled(loading || original == nil)
+                .disabled(loading || original == nil || original?.unverifiedEmpty == true)
             Text("Changes take effect after cron reloads and cannot be rolled back automatically.")
                 .font(.callout).foregroundStyle(.secondary)
             if original?.unverifiedEmpty == true {
-                Text("The router returned no data. The file may be empty or unreadable. Verify existing tasks before saving: saving will replace the file.")
+                Text("The router returned no data and the file could not be verified. Editing is unavailable until the file can be read.")
                     .font(.callout).foregroundStyle(.orange)
             }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             if let notice { Text(notice).foregroundStyle(.secondary) }
             HStack {
                 if loading { ProgressView().controlSize(.small) }
+                if original?.unverifiedEmpty == true { Button("Retry Loading") { Task { await load() } }.disabled(loading) }
                 if canRetryReload { Button("Retry Reload") { Task { await reload() } }.disabled(loading) }
                 Spacer()
                 Button("Save…") { confirmSave = true }
-                    .disabled(loading || original == nil || text == original?.text)
+                    .disabled(loading || original == nil || original?.unverifiedEmpty == true || text == original?.text)
             }
         }
         .task { await load() }
