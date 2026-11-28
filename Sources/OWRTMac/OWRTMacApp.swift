@@ -470,7 +470,7 @@ struct ContentView: View {
             Button("Delete", role: .destructive) { deleteDevice() }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("The saved device and its password will be removed.")
+            Text("The saved device and its password will be removed. Saved certificate trust is also removed unless another saved device uses the same HTTPS host and port.")
         }
     }
 
@@ -654,11 +654,12 @@ struct ContentView: View {
     }
 
     private func deleteDevice() {
-        guard let id = selectedID else { return }
+        guard let id = selectedID, let device = devices.first(where: { $0.id == id }) else { return }
         do {
             try store.deletePassword(for: id)
             let updated = devices.filter { $0.id != id }
             try store.save(updated)
+            CertificateTrustStore().removeTrustIfUnshared(address: device.address, remaining: updated)
             devices = updated
             newDevice()
         } catch { self.error = "Could not delete device: \(error.localizedDescription)" }

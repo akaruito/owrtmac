@@ -96,6 +96,7 @@
 "Verify untrusted HTTPS certificates before connecting. HTTP sends your password without encryption." = "Перед подключением проверяйте недоверенные сертификаты HTTPS. При использовании HTTP пароль передаётся без шифрования.";
 "Delete device?" = "Удалить устройство?";
 "The saved device and its password will be removed." = "Сохранённое устройство и его пароль будут удалены.";
+"The saved device and its password will be removed. Saved certificate trust is also removed unless another saved device uses the same HTTPS host and port." = "Сохранённое устройство и его пароль будут удалены. Доверие к сертификату тоже будет удалено, если другие сохранённые устройства не используют тот же адрес HTTPS и порт.";
 "Current transfer rates from router device counters. History is kept only while this screen is open." = "Текущая скорость передачи по счётчикам устройств роутера. История хранится только пока открыт этот экран.";
 "Device" = "Устройство";
 "Waiting for samples…" = "Ожидание данных…";

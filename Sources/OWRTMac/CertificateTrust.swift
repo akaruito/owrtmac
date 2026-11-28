@@ -14,6 +14,34 @@ enum CertificateDecision {
     case reject, connection, always
 }
 
+struct CertificateTrustStore {
+    private let defaults: UserDefaults
+    private let defaultsKey = "trustedRouterCertificates"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    static func hostKey(address: String) -> String? {
+        guard let components = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              components.scheme?.lowercased() == "https", let host = components.host, !host.isEmpty else { return nil }
+        return hostKey(host: host, port: components.port ?? 443)
+    }
+
+    static func hostKey(host: String, port: Int) -> String {
+        let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return "\(normalized):\(port)"
+    }
+
+    func removeTrustIfUnshared(address: String, remaining: [Device]) {
+        guard let key = Self.hostKey(address: address),
+              !remaining.contains(where: { Self.hostKey(address: $0.address) == key }) else { return }
+        var trusted = defaults.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
+        guard trusted.removeValue(forKey: key) != nil else { return }
+        defaults.set(trusted, forKey: defaultsKey)
+    }
+}
+
 @MainActor
 final class CertificateApprovalBroker {
     private let requestApproval: @MainActor @Sendable (CertificateWarning) async -> CertificateDecision
@@ -29,7 +57,7 @@ final class CertificateApprovalBroker {
     }
 
     func approve(_ warning: CertificateWarning) async -> Bool {
-        let host = "\(warning.host.lowercased()):\(warning.port)"
+        let host = CertificateTrustStore.hostKey(host: warning.host, port: warning.port)
         let key = "\(host)|\(warning.fingerprint)"
         let saved = defaults.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
         if saved[host] == warning.fingerprint || accepted.contains(key) { return true }
