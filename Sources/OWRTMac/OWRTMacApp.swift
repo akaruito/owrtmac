@@ -4,7 +4,14 @@ import AppKit
 @main
 struct OWRTMacApp: App {
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            ContentView().onAppear {
+                if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+                   let icon = NSImage(contentsOf: url) {
+                    NSApplication.shared.applicationIconImage = icon
+                }
+            }
+        }
             .windowResizability(.contentMinSize)
     }
 }
