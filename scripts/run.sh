@@ -2,6 +2,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+if [ -d "/Applications/Xcode.app/Contents/Developer" ] && [ "$(xcode-select -p 2>/dev/null || true)" = "/Library/Developer/CommandLineTools" ]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
 swift build --build-system native
 binary_dir=$(swift build --build-system native --show-bin-path)
 app_dir="$binary_dir/OWRTMac.app"

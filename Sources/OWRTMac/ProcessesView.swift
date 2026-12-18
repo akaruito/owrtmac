@@ -50,7 +50,7 @@ struct ProcessesView: View {
                         Spacer()
                         Menu("Actions") {
                             ForEach(ProcessSignal.allCases, id: \.self) { signal in
-                                Button(signal.title) { pending = PendingSignal(process: process, signal: signal) }
+                                Button(LocalizedStringKey(signal.title)) { pending = PendingSignal(process: process, signal: signal) }
                             }
                         }.disabled(loading || process.pid <= 1)
                     }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))

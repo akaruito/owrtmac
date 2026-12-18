@@ -18,6 +18,9 @@ private struct GeneralSettingsView: View {
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("trafficRefreshInterval") private var refreshInterval = 2
     @AppStorage("appLanguage") private var language = "en"
+    @AppStorage("notifyOnWANDown") private var notifyOnWANDown = false
+    @AppStorage("notifyOnHighMemory") private var notifyOnHighMemory = false
+    @AppStorage("notifyOnNewDevice") private var notifyOnNewDevice = false
 
     var body: some View {
         Form {
@@ -34,7 +37,15 @@ private struct GeneralSettingsView: View {
                 Text("Every 2 seconds").tag(2)
                 Text("Every 5 seconds").tag(5)
             }
+            Section("Notifications") {
+                Toggle("Notify if WAN goes down", isOn: $notifyOnWANDown)
+                Toggle("Notify on high memory usage (> 90%)", isOn: $notifyOnHighMemory)
+                Toggle("Notify on new DHCP device", isOn: $notifyOnNewDevice)
+            }
         }.formStyle(.grouped)
+        .onChange(of: notifyOnWANDown) { enabled in if enabled { NotificationManager.requestAuthorizationIfNeeded() } }
+        .onChange(of: notifyOnHighMemory) { enabled in if enabled { NotificationManager.requestAuthorizationIfNeeded() } }
+        .onChange(of: notifyOnNewDevice) { enabled in if enabled { NotificationManager.requestAuthorizationIfNeeded() } }
     }
 }
 

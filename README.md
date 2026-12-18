@@ -4,7 +4,7 @@
   <h1>OWRTMac</h1>
   <p><strong>A native macOS client for OpenWrt.</strong></p>
   <p>Manage your routers, inspect their status, and open an SSH terminal — all from one Mac app.</p>
-  <p><a href="#getting-started">Getting started</a> · <a href="#features">Features</a> · <a href="#security">Security</a> · <a href="#contributing">Contributing</a></p>
+  <p><a href="#getting-started">Getting started</a> · <a href="#features">Features</a> · <a href="#security">Security</a> · <a href="#contributing">Contributing</a> · <a href="#license">License</a></p>
 </div>
 
 ---
@@ -69,3 +69,7 @@ Use a full address such as `https://192.168.1.1`. If the router uses an untruste
 ## Contributing
 
 Bug reports, ideas, and contributions are welcome. Check the [open issues](https://github.com/akaruito/owrtmac/issues) before opening a new one, and include your macOS version, OpenWrt version, and relevant error message when reporting a problem. Remove passwords, session tokens, and other sensitive information from logs and screenshots.
+
+## License
+
+OWRTMac is available under the [MIT License](LICENSE).

@@ -18,9 +18,19 @@ struct UCIConfigurationView: View {
     @State private var configurationListUnavailable = false
     @State private var editing: UCIEditSelection?
     @State private var adding: UCISection?
-    @State private var removing: UCIEditSelection?
     @State private var addingSection = false
-    @State private var removingSection: UCISection?
+    @State private var activeAlert: UCIAlert?
+
+    private enum UCIAlert: Identifiable {
+        case removeOption(UCIEditSelection)
+        case removeSection(UCISection)
+        var id: String {
+            switch self {
+            case .removeOption(let sel): "opt:\(sel.id)"
+            case .removeSection(let sec): "sec:\(sec.id)"
+            }
+        }
+    }
 
     init(client: RPCClient, token: String, application: LuCIApplication, deadline: Binding<Date?>) {
         self.client = client
@@ -104,7 +114,7 @@ struct UCIConfigurationView: View {
                                                 }.disabled(loading || deadline != nil)
                                                 if !readOnly {
                                                     Button("Remove…", role: .destructive) {
-                                                        removing = UCIEditSelection(section: section, option: option)
+                                                        activeAlert = .removeOption(UCIEditSelection(section: section, option: option))
                                                     }.disabled(loading || deadline != nil)
                                                 }
                                             }.padding(.vertical, 3)
@@ -114,7 +124,7 @@ struct UCIConfigurationView: View {
                                         HStack {
                                             Button("Add Option…") { adding = section }
                                             Spacer()
-                                            Button("Remove Section…", role: .destructive) { removingSection = section }
+                                            Button("Remove Section…", role: .destructive) { activeAlert = .removeSection(section) }
                                         }.disabled(loading || deadline != nil)
                                     }
                                 }
@@ -149,17 +159,19 @@ struct UCIConfigurationView: View {
                                   deadline: $deadline, onApplied: { dismiss() })
             }
         }
-        .alert(item: $removing) { selection in
-            Alert(title: Text("Remove option?"),
-                  message: Text("Removing \(selection.option.name) may affect the service. The router will roll back the change after 90 seconds unless confirmed."),
-                  primaryButton: .destructive(Text("Remove")) { Task { await remove(selection) } },
-                  secondaryButton: .cancel())
-        }
-        .alert(item: $removingSection) { section in
-            Alert(title: Text("Remove section?"),
-                  message: Text("Removing \(section.id) also removes its options and may affect the service. The router will roll back the change after 90 seconds unless confirmed."),
-                  primaryButton: .destructive(Text("Remove")) { Task { await removeSection(section) } },
-                  secondaryButton: .cancel())
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .removeOption(let selection):
+                return Alert(title: Text("Remove option?"),
+                             message: Text("Removing \(selection.option.name) may affect the service. The router will roll back the change after 90 seconds unless confirmed."),
+                             primaryButton: .destructive(Text("Remove")) { Task { await remove(selection) } },
+                             secondaryButton: .cancel())
+            case .removeSection(let section):
+                return Alert(title: Text("Remove section?"),
+                             message: Text("Removing \(section.id) also removes its options and may affect the service. The router will roll back the change after 90 seconds unless confirmed."),
+                             primaryButton: .destructive(Text("Remove")) { Task { await removeSection(section) } },
+                             secondaryButton: .cancel())
+            }
         }
     }
 

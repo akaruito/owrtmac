@@ -391,11 +391,12 @@ enum RPCError: LocalizedError {
 }
 
 struct RPCClient {
-    private let endpoint: URL
-    private let baseURL: URL
-    private let session: URLSession
+    let endpoint: URL
+    let baseURL: URL
+    let session: URLSession
+    let pendingChangeStore: PendingChangeStore
 
-    init(address: String, session: URLSession = .shared) throws {
+    init(address: String, session: URLSession = .shared, pendingChangeStore: PendingChangeStore = .shared) throws {
         guard let components = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
               components.host != nil, components.user == nil, components.password == nil,
@@ -404,6 +405,7 @@ struct RPCClient {
         baseURL = base
         endpoint = base.appendingPathComponent("ubus")
         self.session = session
+        self.pendingChangeStore = pendingChangeStore
     }
 
     func login(username: String, password: String) async throws -> String {
@@ -798,9 +800,7 @@ struct RPCClient {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = fields.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw RPCError.invalidResponse }
-        guard http.statusCode == 200 else { throw RPCError.server("Could not load log (HTTP \(http.statusCode)). Check cgi-io and access permissions.") }
+        let data = try await boundedData(for: request, maximumBytes: 8_000_000, statusErrorPrefix: "Could not load log")
         guard let text = String(data: data, encoding: .utf8) else { throw RPCError.invalidResponse }
         return text
     }
@@ -827,7 +827,7 @@ struct RPCClient {
         return SystemSettings(section: section.key, hostname: hostname, zoneName: section.value["zonename"] as? String)
     }
 
-    private func ensureNoStagedChanges(token: String) async throws {
+    func ensureNoStagedChanges(token: String) async throws {
         let existing = try await call(token: token, object: "uci", method: "changes")
         guard let changes = existing["changes"] as? [String: Any] else { throw RPCError.invalidResponse }
         guard changes.isEmpty else { throw RPCError.server("There are already staged configuration changes in this session. Review them before making another change.") }
@@ -905,18 +905,50 @@ struct RPCClient {
     }
 
     func applyWithRollback(token: String, timeout: Int) async throws {
-        _ = try await call(token: token, object: "uci", method: "apply", arguments: ["rollback": true, "timeout": timeout])
+        let routerKey = baseURL.absoluteString
+        let deadline = Date().addingTimeInterval(TimeInterval(timeout))
+        pendingChangeStore.markPending(routerKey: routerKey, deadline: deadline, uncertain: true)
+        do {
+            _ = try await call(token: token, object: "uci", method: "apply", arguments: ["rollback": true, "timeout": timeout])
+            pendingChangeStore.markPending(routerKey: routerKey, deadline: deadline, uncertain: false)
+        } catch let error as RPCError {
+            switch error {
+            case .accessDenied, .rpc:
+                pendingChangeStore.clear(routerKey: routerKey)
+            default:
+                break
+            }
+            throw error
+        } catch {
+            throw error
+        }
     }
 
     func confirmChanges(token: String) async throws {
         _ = try await call(token: token, object: "uci", method: "confirm")
+        pendingChangeStore.clear(routerKey: baseURL.absoluteString)
     }
 
     func rollbackChanges(token: String) async throws {
         _ = try await call(token: token, object: "uci", method: "rollback")
+        pendingChangeStore.clear(routerKey: baseURL.absoluteString)
     }
 
-    private func cgiRequest(token: String, endpoint: String, field: String, value: String, expectedMIMEType: String? = nil, timeout: TimeInterval = 60) async throws -> Data {
+    func stagedChanges(token: String) async throws -> [String: Any] {
+        let existing = try await call(token: token, object: "uci", method: "changes")
+        guard let changes = existing["changes"] as? [String: Any] else { throw RPCError.invalidResponse }
+        return changes
+    }
+
+    func revertStagedChanges(token: String) async throws {
+        let changes = try await stagedChanges(token: token)
+        for config in changes.keys {
+            _ = try await call(token: token, object: "uci", method: "revert", arguments: ["config": config])
+        }
+    }
+
+    func cgiRequest(token: String, endpoint: String, field: String, value: String,
+                    expectedMIMEType: String? = nil, timeout: TimeInterval = 60, maximumBytes: Int = 8_000_000) async throws -> Data {
         var fields = URLComponents()
         fields.queryItems = [URLQueryItem(name: "sessionid", value: token), URLQueryItem(name: field, value: value)]
         var request = URLRequest(url: baseURL.appendingPathComponent("cgi-bin/\(endpoint)"))
@@ -924,11 +956,14 @@ struct RPCClient {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = fields.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw RPCError.invalidResponse }
-        guard http.statusCode == 200 else { throw RPCError.server("Request failed (HTTP \(http.statusCode)). Check cgi-io and access permissions.") }
-        if let expectedMIMEType, http.mimeType?.lowercased() != expectedMIMEType { throw RPCError.invalidResponse }
-        return data
+        return try await boundedData(for: request, maximumBytes: maximumBytes, expectedMIMEType: expectedMIMEType, statusErrorPrefix: "Request failed")
+    }
+
+    private func boundedData(for request: URLRequest, maximumBytes: Int, expectedMIMEType: String? = nil, statusErrorPrefix: String) async throws -> Data {
+        let delegate = BoundedDownloadDelegate(maximumBytes: maximumBytes, expectedMIMEType: expectedMIMEType, statusErrorPrefix: statusErrorPrefix)
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        return try await delegate.start(task: task)
     }
 
     func uciConfigurations(token: String) async throws -> [String] {
@@ -1086,7 +1121,7 @@ struct RPCClient {
         } catch RPCError.rpc(5) {
             let data: Data
             do {
-                data = try await cgiRequest(token: token, endpoint: "cgi-download", field: "path", value: "/etc/crontabs/root", expectedMIMEType: "application/octet-stream")
+                data = try await cgiRequest(token: token, endpoint: "cgi-download", field: "path", value: "/etc/crontabs/root", expectedMIMEType: "application/octet-stream", maximumBytes: 65_536)
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as URLError {
@@ -1317,7 +1352,7 @@ struct RPCClient {
             }
             command = "\(executable) \(action.rawValue) \(name)"
         }
-        let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: command, timeout: 300)
+        let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: command, timeout: 300, maximumBytes: 1_000_000)
         guard data.count <= 1_000_000,
               let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let code = result["code"] as? Int else { throw RPCError.invalidResponse }
@@ -1326,7 +1361,7 @@ struct RPCClient {
 
     func availablePackages(token: String, backend: PackageBackend) async throws -> [InstalledPackage] {
         guard let executable = backend.executable else { throw RPCError.server("Available packages are not supported by this router's package interface.") }
-        let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: "\(executable) list-available", timeout: 120)
+        let data = try await cgiRequest(token: token, endpoint: "cgi-exec", field: "command", value: "\(executable) list-available", timeout: 120, maximumBytes: 32_000_000)
         if data.isEmpty { return [] }
         let packages = try Self.parseInstalledPackages(data, maximumBytes: 32_000_000)
         var seen = Set<String>()
@@ -1424,7 +1459,7 @@ struct RPCClient {
         try await runInitAction(token: token, name: script.name, action: action)
     }
 
-    private func call(token: String, object: String, method: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
+    func call(token: String, object: String, method: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1440,5 +1475,118 @@ struct RPCClient {
         guard let result = json["result"] as? [Any], let status = result.first as? Int else { throw RPCError.invalidResponse }
         guard status == 0 else { throw RPCError.rpc(status) }
         return result.count > 1 ? (result[1] as? [String: Any] ?? [:]) : [:]
+    }
+}
+
+private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maximumBytes: Int
+    private let expectedMIMEType: String?
+    private let statusErrorPrefix: String
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var storedError: Error?
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var finished = false
+
+    init(maximumBytes: Int, expectedMIMEType: String?, statusErrorPrefix: String) {
+        self.maximumBytes = maximumBytes
+        self.expectedMIMEType = expectedMIMEType
+        self.statusErrorPrefix = statusErrorPrefix
+    }
+
+    func start(task: URLSessionDataTask) async throws -> Data {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                self.continuation = continuation
+                let alreadyFinished = self.finished
+                let error = self.storedError
+                let data = self.buffer
+                if alreadyFinished { self.continuation = nil }
+                lock.unlock()
+
+                if alreadyFinished {
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: data) }
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            fail(RPCError.invalidResponse)
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 200 else {
+            fail(RPCError.server("\(statusErrorPrefix) (HTTP \(http.statusCode)). Check cgi-io and access permissions."))
+            completionHandler(.cancel)
+            return
+        }
+        if let expectedMIMEType, http.mimeType?.lowercased() != expectedMIMEType {
+            fail(RPCError.invalidResponse)
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > Int64(maximumBytes) {
+            fail(RPCError.server("The router response exceeded the \(Self.limitLabel(maximumBytes)) limit."))
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        let exceeded = buffer.count + data.count > maximumBytes
+        if !exceeded {
+            buffer.append(data)
+        }
+        lock.unlock()
+        if exceeded {
+            fail(RPCError.server("The router response exceeded the \(Self.limitLabel(maximumBytes)) limit."))
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let alreadyFinished = finished
+        let cont = continuation
+        let errorToResume = storedError ?? error
+        let data = buffer
+        finished = true
+        continuation = nil
+        lock.unlock()
+        guard !alreadyFinished, let cont else { return }
+        if let errorToResume {
+            cont.resume(throwing: errorToResume)
+        } else {
+            cont.resume(returning: data)
+        }
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        if storedError == nil { storedError = error }
+        let alreadyFinished = finished
+        let cont = continuation
+        finished = true
+        continuation = nil
+        buffer.removeAll(keepingCapacity: false)
+        lock.unlock()
+        if !alreadyFinished, let cont {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private static func limitLabel(_ bytes: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
 }

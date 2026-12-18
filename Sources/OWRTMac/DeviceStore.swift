@@ -6,6 +6,8 @@ struct Device: Codable, Identifiable, Equatable {
     var name: String
     var address: String
     var username: String
+    var sshUsername: String?
+    var sshPort: String?
 }
 
 struct DeviceStore {
