@@ -6,6 +6,7 @@ struct OverviewView: View {
     let loading: Bool
     @Binding var section: RouterSection
     let onRefresh: () -> Void
+    @Environment(\.locale) private var locale
 
     private var wanInterface: NetworkInterface? {
         overview.interfaces.first(where: { $0.name == "wan" })
@@ -56,21 +57,19 @@ struct OverviewView: View {
                     .padding(.vertical, 3)
                     .background(.green.opacity(0.14), in: Capsule())
                 }
-                Text(overview.model)
+                Text("\(overview.model) · \(address)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                     .textSelection(.enabled)
-                HStack(spacing: 8) {
-                    Text(overview.release)
-                        .font(.caption)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
-                    Text(address)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
+                Text(overview.release)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.quaternary.opacity(0.8), in: RoundedRectangle(cornerRadius: 6))
+                    .textSelection(.enabled)
             }
 
             Spacer()
@@ -209,35 +208,41 @@ struct OverviewView: View {
     }
 
     private var detailsGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), alignment: .top)], spacing: 16) {
-            GroupBox("System") {
-                VStack(alignment: .leading, spacing: 8) {
-                    LabeledContent("Hostname", value: overview.hostname).textSelection(.enabled)
-                    LabeledContent("Model", value: overview.model).textSelection(.enabled)
-                    LabeledContent("Version", value: overview.release).textSelection(.enabled)
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), alignment: .top)], spacing: 14) {
+            detailCard {
+                Text("System").font(.headline)
+                VStack(spacing: 0) {
+                    infoRow("Hostname", value: overview.hostname)
+                    Divider()
+                    infoRow("Model", value: overview.model)
+                    Divider()
+                    infoRow("Version", value: overview.release)
                     if let architecture = overview.architecture {
-                        LabeledContent("Architecture", value: architecture).textSelection(.enabled)
+                        Divider()
+                        infoRow("Architecture", value: architecture)
                     }
                     if let kernel = overview.kernel {
-                        LabeledContent("Kernel", value: kernel).textSelection(.enabled)
+                        Divider()
+                        infoRow("Kernel", value: kernel)
                     }
-                    LabeledContent("Uptime", value: formattedUptime(overview.uptime))
+                    Divider()
+                    infoRow("Uptime", value: formattedUptime(overview.uptime))
                 }
-                .padding(4)
             }
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Interfaces").font(.headline)
-                        Spacer()
-                        Button("Manage…") { section = .interfaces }
-                            .buttonStyle(.link)
-                    }
-                    if overview.interfaces.isEmpty {
-                        Text("No interfaces found").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(overview.interfaces) { interface in
+            detailCard {
+                HStack {
+                    Text("Interfaces").font(.headline)
+                    Spacer()
+                    Button("Manage…") { section = .interfaces }
+                        .buttonStyle(.link)
+                }
+                if overview.interfaces.isEmpty {
+                    Text("No interfaces found").foregroundStyle(.secondary)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(overview.interfaces.enumerated()), id: \.element.id) { index, interface in
+                            if index > 0 { Divider() }
                             HStack(spacing: 8) {
                                 Image(systemName: "circle.fill")
                                     .font(.system(size: 7))
@@ -255,13 +260,39 @@ struct OverviewView: View {
                                     .lineLimit(1)
                                     .textSelection(.enabled)
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 6)
                         }
                     }
                 }
-                .padding(4)
             }
         }
+    }
+
+    private func detailCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+    }
+
+    private func infoRow(_ label: LocalizedStringKey, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(2)
+                .textSelection(.enabled)
+        }
+        .font(.subheadline)
+        .padding(.vertical, 6)
     }
 
     private func metricCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -312,6 +343,6 @@ struct OverviewView: View {
 
     private func formattedUptime(_ seconds: TimeInterval) -> String {
         Duration.seconds(Int(max(0, seconds)))
-            .formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated))
+            .formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated).locale(locale))
     }
 }

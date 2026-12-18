@@ -4,6 +4,7 @@ struct DHCPLeasesView: View {
     let client: RPCClient
     let token: String
     @Binding var deadline: Date?
+    @Environment(\.locale) private var locale
 
     @State private var leases: [DHCPLease] = []
     @State private var loading = false
@@ -183,7 +184,7 @@ struct DHCPLeasesView: View {
         case .expired: "Expired"
         case .unknown: "Unknown"
         case .seconds(let value):
-            Duration.seconds(value).formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated))
+            Duration.seconds(value).formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated).locale(locale))
         }
     }
 
