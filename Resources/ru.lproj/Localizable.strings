@@ -555,3 +555,10 @@
 "Kill" = "Принудительно завершить (KILL)";
 "No processes found." = "Процессы не найдены.";
 "No matching processes." = "Подходящие процессы не найдены.";
+"Unverified configuration change (%llds)" = "Неподтверждённое изменение настроек (%lld с)";
+"The apply response was interrupted. Keep or revert changes before the router rolls back at %@." = "Ответ на применение изменений был прерван. Подтвердите или откатите изменения до автоматического отката в %@.";
+"Dismiss" = "Скрыть";
+"Uncommitted staged configuration changes" = "Неприменённые подготовленные изменения";
+"Staged UCI changes were found on the router from a previous operation." = "На роутере обнаружены незавершённые изменения UCI от предыдущей операции.";
+"Revert Staged" = "Отменить изменения";
+"Apply (90s Rollback)" = "Применить (откат 90 с)";

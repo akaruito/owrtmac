@@ -206,7 +206,7 @@ extension RPCClient {
     }
 
     func downloadBackupArchive(token: String) async throws -> Data {
-        let data = try await cgiRequest(token: token, endpoint: "cgi-backup", field: "sessionid", value: token, timeout: 120)
+        let data = try await cgiRequest(token: token, endpoint: "cgi-backup", field: "sessionid", value: token, timeout: 120, maximumBytes: 64_000_000)
         // cgiRequest sends sessionid twice if field == "sessionid", which is harmless; validate gzip header (0x1f 0x8b)
         guard data.count >= 2, data[data.startIndex] == 0x1f, data[data.index(after: data.startIndex)] == 0x8b else {
             throw RPCError.server("The router did not return a valid gzip backup archive. Check cgi-io and permissions.")

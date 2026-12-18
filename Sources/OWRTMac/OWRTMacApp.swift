@@ -222,6 +222,8 @@ struct ContentView: View {
     @State private var error: String?
     @State private var loading = false
     @State private var pendingDeadline: Date?
+    @State private var pendingUncertain = false
+    @State private var hasStagedChanges = false
     @State private var pendingBusy = false
     @State private var pendingNotice: String?
     @State private var certificateWarning: CertificateWarning?
@@ -323,15 +325,36 @@ struct ContentView: View {
                         let remaining = max(0, Int(ceil(deadline.timeIntervalSince(context.date))))
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Confirm configuration changes (\(remaining)s)").font(.headline)
-                                Text("Changes will be rolled back unless confirmed before \(deadline.formatted(date: .omitted, time: .standard)).")
+                                Text(pendingUncertain
+                                     ? "Unverified configuration change (\(remaining)s)"
+                                     : "Confirm configuration changes (\(remaining)s)")
+                                    .font(.headline)
+                                Text(pendingUncertain
+                                     ? "The apply response was interrupted. Keep or revert changes before the router rolls back at \(deadline.formatted(date: .omitted, time: .standard))."
+                                     : "Changes will be rolled back unless confirmed before \(deadline.formatted(date: .omitted, time: .standard)).")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
+                            if pendingUncertain {
+                                Button("Dismiss") { dismissUncertainPending() }
+                            }
                             Button("Revert") { Task { await finishPendingChange(keep: false) } }
                             Button("Keep Changes") { Task { await finishPendingChange(keep: true) } }
                         }.disabled(pendingBusy)
                     }
+                }.padding(.horizontal, 24).padding(.bottom, 12)
+            } else if hasStagedChanges {
+                GroupBox {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Uncommitted staged configuration changes").font(.headline)
+                            Text("Staged UCI changes were found on the router from a previous operation.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Revert Staged") { Task { await revertStaged() } }
+                        Button("Apply (90s Rollback)") { Task { await applyStaged() } }
+                    }.disabled(pendingBusy)
                 }.padding(.horizontal, 24).padding(.bottom, 12)
             }
             if let pendingNotice { Text(pendingNotice).foregroundStyle(.secondary).padding(.horizontal, 24).padding(.bottom, 12) }
@@ -526,8 +549,15 @@ struct ContentView: View {
             let delay = max(0, deadline.timeIntervalSinceNow) + 2
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, pendingDeadline == deadline else { return }
+            if let key = client?.baseURL.absoluteString {
+                PendingChangeStore.shared.clear(routerKey: key)
+            }
             pendingDeadline = nil
+            pendingUncertain = false
             pendingNotice = "The confirmation period has ended. Refresh to check the router's current state."
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PendingChangeStore.didChangeNotification)) { _ in
+            syncPendingFromStore()
         }
         .onAppear {
             do { devices = try store.load() }
@@ -886,10 +916,67 @@ struct ContentView: View {
             section = .overview
             overview = newOverview
             RouterRegistry.shared.update(windowID: windowID, deviceName: name, address: address, overview: newOverview)
+            if let record = PendingChangeStore.shared.activeRecord(for: newClient.baseURL.absoluteString) {
+                pendingDeadline = record.deadline
+                pendingUncertain = record.uncertain
+                hasStagedChanges = false
+            } else {
+                pendingDeadline = nil
+                pendingUncertain = false
+                let staged = (try? await newClient.stagedChanges(token: newToken)) ?? [:]
+                hasStagedChanges = !staged.isEmpty
+            }
             if let leases = try? await newClient.dhcpLeases(token: newToken) {
                 knownDHCPMACs = Set(leases.compactMap { $0.identifier?.uppercased() })
             }
         } catch { self.error = error.localizedDescription }
+    }
+
+    private func syncPendingFromStore() {
+        guard let key = client?.baseURL.absoluteString else { return }
+        if let record = PendingChangeStore.shared.activeRecord(for: key) {
+            pendingDeadline = record.deadline
+            pendingUncertain = record.uncertain
+            hasStagedChanges = false
+        }
+    }
+
+    private func dismissUncertainPending() {
+        if let key = client?.baseURL.absoluteString {
+            PendingChangeStore.shared.clear(routerKey: key)
+        }
+        pendingDeadline = nil
+        pendingUncertain = false
+    }
+
+    private func revertStaged() async {
+        guard let client, let token else { return }
+        pendingBusy = true
+        defer { pendingBusy = false }
+        error = nil
+        do {
+            try await client.revertStagedChanges(token: token)
+            hasStagedChanges = false
+            pendingNotice = "Staged configuration changes reverted."
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func applyStaged() async {
+        guard let client, let token else { return }
+        pendingBusy = true
+        defer { pendingBusy = false }
+        error = nil
+        let limit = Date().addingTimeInterval(90)
+        do {
+            try await client.applyWithRollback(token: token, timeout: 90)
+            pendingDeadline = limit
+            pendingUncertain = false
+            hasStagedChanges = false
+        } catch {
+            self.error = "Could not verify whether the change was applied: \(error.localizedDescription)."
+        }
     }
 
     private func finishPendingChange(keep: Bool) async {
@@ -898,9 +985,19 @@ struct ContentView: View {
         defer { pendingBusy = false }
         error = nil
         do {
-            if keep { try await client.confirmChanges(token: token) }
-            else { try await client.rollbackChanges(token: token) }
+            if keep {
+                try await client.confirmChanges(token: token)
+            } else {
+                do {
+                    try await client.rollbackChanges(token: token)
+                } catch RPCError.rpc(5) where pendingUncertain {
+                    PendingChangeStore.shared.clear(routerKey: client.baseURL.absoluteString)
+                }
+                _ = try? await client.revertStagedChanges(token: token)
+            }
             pendingDeadline = nil
+            pendingUncertain = false
+            hasStagedChanges = false
             pendingNotice = keep ? "Configuration changes confirmed." : "Configuration changes reverted."
             do {
                 overview = try await client.overview(token: token)

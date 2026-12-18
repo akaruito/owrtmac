@@ -9,10 +9,20 @@ struct FirewallView: View {
     @State private var loading = false
     @State private var loaded = false
     @State private var error: String?
-    @State private var pending: FirewallRule?
     @State private var query = ""
-    @State private var pendingRemoval: FirewallRule?
+    @State private var activeAlert: FirewallAlert?
     @State private var editing: FirewallRule?
+
+    private enum FirewallAlert: Identifiable {
+        case toggle(FirewallRule)
+        case delete(FirewallRule)
+        var id: String {
+            switch self {
+            case .toggle(let rule): "toggle:\(rule.id)"
+            case .delete(let rule): "delete:\(rule.id)"
+            }
+        }
+    }
     @State private var newName = ""
     @State private var showingForward = false
     @State private var showingRule = false
@@ -52,11 +62,11 @@ struct FirewallView: View {
                                 .font(.headline)
                             Spacer()
                             Text(rule.enabled ? "Enabled" : "Disabled").foregroundStyle(.secondary)
-                            Button(rule.enabled ? "Disable…" : "Enable…") { pending = rule }
+                            Button(rule.enabled ? "Disable…" : "Enable…") { activeAlert = .toggle(rule) }
                                 .disabled(loading || deadline != nil)
                             Menu {
                                 Button("Rename…") { newName = rule.name; editing = rule }
-                                Button("Delete…", role: .destructive) { pendingRemoval = rule }
+                                Button("Delete…", role: .destructive) { activeAlert = .delete(rule) }
                             } label: { Image(systemName: "ellipsis") }
                             .help("Rule actions").disabled(loading || deadline != nil)
                         }
@@ -96,17 +106,19 @@ struct FirewallView: View {
                 }
             }.padding(24).frame(width: 420)
         }
-        .alert(item: $pendingRemoval) { rule in
-            Alert(title: Text("Delete firewall rule?"),
-                  message: Text("Removing \(rule.name) may expose services or interrupt connectivity. Confirm the change within 90 seconds or the router will roll it back."),
-                  primaryButton: .destructive(Text("Delete")) { Task { await change(rule, operation: .delete) } },
-                  secondaryButton: .cancel())
-        }
-        .alert(item: $pending) { rule in
-            Alert(title: Text(rule.enabled ? "Disable rule?" : "Enable rule?"),
-                  message: Text("Changing firewall rules may expose services or interrupt connectivity. Confirm the change within 90 seconds or the router will roll it back."),
-                  primaryButton: .default(Text(rule.enabled ? "Disable" : "Enable")) { Task { await change(rule, operation: .toggle) } },
-                  secondaryButton: .cancel())
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .delete(let rule):
+                return Alert(title: Text("Delete firewall rule?"),
+                             message: Text("Removing \(rule.name) may expose services or interrupt connectivity. Confirm the change within 90 seconds or the router will roll it back."),
+                             primaryButton: .destructive(Text("Delete")) { Task { await change(rule, operation: .delete) } },
+                             secondaryButton: .cancel())
+            case .toggle(let rule):
+                return Alert(title: Text(rule.enabled ? "Disable rule?" : "Enable rule?"),
+                             message: Text("Changing firewall rules may expose services or interrupt connectivity. Confirm the change within 90 seconds or the router will roll it back."),
+                             primaryButton: .default(Text(rule.enabled ? "Disable" : "Enable")) { Task { await change(rule, operation: .toggle) } },
+                             secondaryButton: .cancel())
+            }
         }
     }
 

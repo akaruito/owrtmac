@@ -17,10 +17,20 @@ struct WirelessView: View {
     @State private var newPassword = ""
     @State private var editingPassword = false
     @State private var notice: String?
-    @State private var pendingToggle: WirelessNetwork?
+    @State private var activeAlert: WirelessAlert?
     @State private var editingRadio: WirelessRadioConfig?
     @State private var qrNetwork: WirelessNetwork?
-    @State private var disconnectTarget: WirelessClient?
+
+    private enum WirelessAlert: Identifiable {
+        case toggle(WirelessNetwork)
+        case disconnect(WirelessClient)
+        var id: String {
+            switch self {
+            case .toggle(let network): "toggle:\(network.id)"
+            case .disconnect(let client): "disconnect:\(client.id)"
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -68,7 +78,7 @@ struct WirelessView: View {
                                         Spacer()
                                         if let disabled = network.disabled {
                                             Text(disabled ? "Disabled" : "Enabled").font(.caption).foregroundStyle(.secondary)
-                                            Button(disabled ? "Enable…" : "Disable…") { pendingToggle = network }
+                                            Button(disabled ? "Enable…" : "Disable…") { activeAlert = .toggle(network) }
                                                 .disabled(loading || deadline != nil)
                                         }
                                         if network.section != nil && configurationError == nil {
@@ -123,7 +133,7 @@ struct WirelessView: View {
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
-                            Button("Disconnect…", role: .destructive) { disconnectTarget = station }
+                            Button("Disconnect…", role: .destructive) { activeAlert = .disconnect(station) }
                                 .disabled(loading)
                         }.padding(4)
                     }
@@ -134,18 +144,20 @@ struct WirelessView: View {
         .onChange(of: deadline) { value in
             if value == nil { Task { await load() } }
         }
-        .alert(item: $pendingToggle) { network in
-            let enable = network.disabled == true
-            return Alert(title: Text(enable ? "Enable wireless network?" : "Disable wireless network?"),
-                         message: Text("This change may disconnect wireless clients. It will be rolled back after 90 seconds unless confirmed."),
-                         primaryButton: .default(Text(enable ? "Enable" : "Disable")) { Task { await toggleNetwork(network, enable: enable) } },
-                         secondaryButton: .cancel())
-        }
-        .alert(item: $disconnectTarget) { station in
-            Alert(title: Text("Disconnect client?"),
-                  message: Text("Deauthenticate \(station.hostname ?? station.mac) from \(station.interface)?"),
-                  primaryButton: .destructive(Text("Disconnect")) { Task { await disconnectClient(station) } },
-                  secondaryButton: .cancel())
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .toggle(let network):
+                let enable = network.disabled == true
+                return Alert(title: Text(enable ? "Enable wireless network?" : "Disable wireless network?"),
+                             message: Text("This change may disconnect wireless clients. It will be rolled back after 90 seconds unless confirmed."),
+                             primaryButton: .default(Text(enable ? "Enable" : "Disable")) { Task { await toggleNetwork(network, enable: enable) } },
+                             secondaryButton: .cancel())
+            case .disconnect(let station):
+                return Alert(title: Text("Disconnect client?"),
+                             message: Text("Deauthenticate \(station.hostname ?? station.mac) from \(station.interface)?"),
+                             primaryButton: .destructive(Text("Disconnect")) { Task { await disconnectClient(station) } },
+                             secondaryButton: .cancel())
+            }
         }
         .sheet(item: $editingRadio) { config in
             WirelessRadioEditor(client: client, token: token, config: config, deadline: $deadline)
