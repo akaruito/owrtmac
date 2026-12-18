@@ -562,3 +562,7 @@
 "Staged UCI changes were found on the router from a previous operation." = "На роутере обнаружены незавершённые изменения UCI от предыдущей операции.";
 "Revert Staged" = "Отменить изменения";
 "Apply (90s Rollback)" = "Применить (откат 90 с)";
+"Configuration changes confirmed." = "Изменения настроек подтверждены.";
+"Configuration changes reverted." = "Изменения настроек отменены.";
+"Staged configuration changes reverted." = "Подготовленные изменения отменены.";
+"The confirmation period has ended. Refresh to check the router's current state." = "Время подтверждения истекло. Обновите экран, чтобы проверить текущее состояние роутера.";

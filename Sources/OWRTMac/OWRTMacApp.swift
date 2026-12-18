@@ -319,48 +319,79 @@ struct ContentView: View {
             .padding(24)
             }
 
-            if let deadline = pendingDeadline {
-                GroupBox {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        let remaining = max(0, Int(ceil(deadline.timeIntervalSince(context.date))))
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(pendingUncertain
-                                     ? "Unverified configuration change (\(remaining)s)"
-                                     : "Confirm configuration changes (\(remaining)s)")
-                                    .font(.headline)
-                                Text(pendingUncertain
-                                     ? "The apply response was interrupted. Keep or revert changes before the router rolls back at \(deadline.formatted(date: .omitted, time: .standard))."
-                                     : "Changes will be rolled back unless confirmed before \(deadline.formatted(date: .omitted, time: .standard)).")
-                                    .font(.caption).foregroundStyle(.secondary)
+            let hasTopBar = overview == nil || section.configuration != nil || loading
+            if pendingDeadline != nil || hasStagedChanges || pendingNotice != nil || error != nil {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let deadline = pendingDeadline {
+                        GroupBox {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                let remaining = max(0, Int(ceil(deadline.timeIntervalSince(context.date))))
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(pendingUncertain
+                                             ? "Unverified configuration change (\(remaining)s)"
+                                             : "Confirm configuration changes (\(remaining)s)")
+                                            .font(.headline)
+                                        Text(pendingUncertain
+                                             ? "The apply response was interrupted. Keep or revert changes before the router rolls back at \(deadline.formatted(date: .omitted, time: .standard))."
+                                             : "Changes will be rolled back unless confirmed before \(deadline.formatted(date: .omitted, time: .standard)).")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if pendingUncertain {
+                                        Button("Dismiss") { dismissUncertainPending() }
+                                    }
+                                    Button("Revert") { Task { await finishPendingChange(keep: false) } }
+                                    Button("Keep Changes") { Task { await finishPendingChange(keep: true) } }
+                                }.disabled(pendingBusy)
                             }
-                            Spacer()
-                            if pendingUncertain {
-                                Button("Dismiss") { dismissUncertainPending() }
-                            }
-                            Button("Revert") { Task { await finishPendingChange(keep: false) } }
-                            Button("Keep Changes") { Task { await finishPendingChange(keep: true) } }
-                        }.disabled(pendingBusy)
-                    }
-                }.padding(.horizontal, 24).padding(.bottom, 12)
-            } else if hasStagedChanges {
-                GroupBox {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Uncommitted staged configuration changes").font(.headline)
-                            Text("Staged UCI changes were found on the router from a previous operation.")
-                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Button("Revert Staged") { Task { await revertStaged() } }
-                        Button("Apply (90s Rollback)") { Task { await applyStaged() } }
-                    }.disabled(pendingBusy)
-                }.padding(.horizontal, 24).padding(.bottom, 12)
-            }
-            if let pendingNotice { Text(pendingNotice).foregroundStyle(.secondary).padding(.horizontal, 24).padding(.bottom, 12) }
-            if let error {
-                Text(error).foregroundStyle(.red).textSelection(.enabled)
-                    .padding(.horizontal, 24).padding(.bottom, 12)
+                    } else if hasStagedChanges {
+                        GroupBox {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Uncommitted staged configuration changes").font(.headline)
+                                    Text("Staged UCI changes were found on the router from a previous operation.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Revert Staged") { Task { await revertStaged() } }
+                                Button("Apply (90s Rollback)") { Task { await applyStaged() } }
+                            }.disabled(pendingBusy)
+                        }
+                    }
+                    if let pendingNotice {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(LocalizedStringKey(pendingNotice))
+                                .font(.callout)
+                            Spacer()
+                            Button {
+                                self.pendingNotice = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+                        )
+                    }
+                    if let error {
+                        Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, hasTopBar ? 0 : 16)
+                .padding(.bottom, 12)
             }
 
             if let overview {
@@ -555,6 +586,12 @@ struct ContentView: View {
             pendingDeadline = nil
             pendingUncertain = false
             pendingNotice = "The confirmation period has ended. Refresh to check the router's current state."
+        }
+        .task(id: pendingNotice) {
+            guard let notice = pendingNotice else { return }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, pendingNotice == notice else { return }
+            pendingNotice = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: PendingChangeStore.didChangeNotification)) { _ in
             syncPendingFromStore()
