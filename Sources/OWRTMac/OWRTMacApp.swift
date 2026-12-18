@@ -76,7 +76,7 @@ private struct MenuBarContentView: View {
     }
 }
 
-private enum RouterSection: String, CaseIterable, Identifiable {
+enum RouterSection: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case interfaces = "Interfaces"
     case leases = "DHCP Leases"
@@ -412,30 +412,13 @@ struct ContentView: View {
                                                  category: section == .services ? .services : section == .vpn ? .vpn : .network)
                                     .id(section)
                             } else {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(LocalizedStringKey(section.rawValue)).font(.largeTitle.bold())
-                                    Text(overview.model).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("Refresh") { Task { await refresh() } }
-                                    .keyboardShortcut("r", modifiers: .command)
-                                    .disabled(loading)
-                            }
-                            GroupBox("System") {
-                                LabeledContent("Hostname", value: overview.hostname)
-                                LabeledContent("Version", value: overview.release)
-                                LabeledContent("Uptime", value: uptime(overview.uptime))
-                                if let architecture = overview.architecture { LabeledContent("Architecture", value: architecture) }
-                                if let kernel = overview.kernel { LabeledContent("Kernel", value: kernel) }
-                                if let memory = overview.memory, memory.total > 0 {
-                                    let used = memory.total - memory.free
-                                    LabeledContent("Memory", value: "\(ByteCountFormatter.string(fromByteCount: Int64(clamping: used), countStyle: .memory)) / \(ByteCountFormatter.string(fromByteCount: Int64(clamping: memory.total), countStyle: .memory))")
-                                }
-                                if let wan = overview.interfaces.first(where: { $0.name == "wan" || $0.name == "wan6" }) {
-                                    LabeledContent("WAN", value: wan.isUp ? (wan.addresses.first ?? "Up") : "Down")
-                                }
-                            }
+                                OverviewView(
+                                    overview: overview,
+                                    address: address,
+                                    loading: loading,
+                                    section: $section,
+                                    onRefresh: { Task { await refresh() } }
+                                )
                             }
                         }.padding(24)
                     }
@@ -1024,11 +1007,6 @@ struct ContentView: View {
             knownDHCPMACs.formUnion(currentMACs)
         }
     }
-
-    private func uptime(_ seconds: TimeInterval) -> String {
-        let hours = Int(seconds) / 3600
-        return "\(hours / 24) days \(hours % 24) hours"
-    }
 }
 
 private struct QuickJumpSheet: View {
@@ -1039,7 +1017,9 @@ private struct QuickJumpSheet: View {
     private var filtered: [RouterSection] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return RouterSection.allCases.filter {
-            text.isEmpty || $0.rawValue.localizedCaseInsensitiveContains(text)
+            text.isEmpty ||
+            $0.rawValue.localizedCaseInsensitiveContains(text) ||
+            NSLocalizedString($0.rawValue, comment: "").localizedCaseInsensitiveContains(text)
         }
     }
 

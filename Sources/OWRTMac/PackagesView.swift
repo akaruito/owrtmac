@@ -62,7 +62,7 @@ struct PackagesView: View {
                     .disabled(loading || backend?.executable == nil || hasPendingChange)
             }
             Picker("Packages", selection: $display) {
-                ForEach(PackageDisplay.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                ForEach(PackageDisplay.allCases, id: \.self) { Text(LocalizedStringKey($0.rawValue)).tag($0) }
             }.pickerStyle(.segmented).disabled(loading)
             TextField("Search packages", text: $query).textFieldStyle(.roundedBorder)
             HStack {

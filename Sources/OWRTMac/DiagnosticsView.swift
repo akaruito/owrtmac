@@ -24,7 +24,7 @@ struct DiagnosticsView: View {
                         .disabled(running)
                     HStack {
                         Picker("Tool", selection: $tool) {
-                            ForEach(DiagnosticTool.allCases) { item in Text(item.rawValue).tag(item) }
+                            ForEach(DiagnosticTool.allCases) { item in Text(LocalizedStringKey(item.rawValue)).tag(item) }
                         }.frame(maxWidth: 240).disabled(running)
                         Spacer()
                         if running { ProgressView().controlSize(.small) }

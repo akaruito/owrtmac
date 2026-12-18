@@ -57,11 +57,11 @@ struct ResourcesView: View {
                         )
                         if samples.count >= 2 {
                             Chart(samples) { sample in
-                                LineMark(x: .value("Time", sample.timestamp), y: .value("Load", sample.load1))
+                                LineMark(x: .value("Time", sample.timestamp), y: .value("Load value", sample.load1))
                                     .foregroundStyle(by: .value("Window", "1m"))
-                                LineMark(x: .value("Time", sample.timestamp), y: .value("Load", sample.load5))
+                                LineMark(x: .value("Time", sample.timestamp), y: .value("Load value", sample.load5))
                                     .foregroundStyle(by: .value("Window", "5m"))
-                                LineMark(x: .value("Time", sample.timestamp), y: .value("Load", sample.load15))
+                                LineMark(x: .value("Time", sample.timestamp), y: .value("Load value", sample.load15))
                                     .foregroundStyle(by: .value("Window", "15m"))
                             }
                             .frame(height: 160)
