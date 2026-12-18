@@ -11,10 +11,11 @@ final class SSHSession: NSObject, ObservableObject, @preconcurrency LocalProcess
     @Published var username = ""
     @Published var port = "22"
 
-    func configure(routerAddress: String, defaultUsername: String) {
+    func configure(routerAddress: String, defaultUsername: String, defaultPort: String = "22") {
         guard host.isEmpty else { return }
         host = URLComponents(string: routerAddress)?.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) ?? ""
         username = defaultUsername
+        port = defaultPort.isEmpty ? "22" : defaultPort
     }
 
     func connect(host: String, username: String, port: String) throws {
@@ -75,6 +76,8 @@ struct SSHTerminalView: View {
     @ObservedObject var session: SSHSession
     let routerAddress: String
     let defaultUsername: String
+    var defaultPort: String = "22"
+    var onSaveSettings: ((String, String) -> Void)? = nil
     @State private var error: String?
 
     var body: some View {
@@ -106,14 +109,17 @@ struct SSHTerminalView: View {
             }
         }
         .onAppear {
-            session.configure(routerAddress: routerAddress, defaultUsername: defaultUsername)
+            session.configure(routerAddress: routerAddress, defaultUsername: defaultUsername, defaultPort: defaultPort)
         }
     }
 
     private func connect() {
+        let user = session.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = session.port.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             try session.connect(host: session.host.trimmingCharacters(in: .whitespacesAndNewlines),
-                                username: session.username.trimmingCharacters(in: .whitespacesAndNewlines), port: session.port)
+                                username: user, port: port)
+            onSaveSettings?(user, port)
             error = nil
         } catch { self.error = error.localizedDescription }
     }

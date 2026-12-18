@@ -3,6 +3,8 @@ import SwiftUI
 struct SystemSettingsView: View {
     let client: RPCClient
     let token: String
+    let username: String
+    let onPasswordChanged: (String) -> Void
 
     @State private var settings: SystemSettings?
     @State private var hostname = ""
@@ -18,6 +20,18 @@ struct SystemSettingsView: View {
     @State private var zones: [RouterTimeZone] = []
     @State private var selectedZone = ""
     @State private var showZoneConfirmation = false
+    @State private var newPassword = ""
+    @State private var confirmPassword = ""
+    @State private var showPasswordConfirmation = false
+
+    init(client: RPCClient, token: String, username: String = "root",
+         rollbackDeadline: Binding<Date?>, onPasswordChanged: @escaping (String) -> Void = { _ in }) {
+        self.client = client
+        self.token = token
+        self.username = username
+        self._rollbackDeadline = rollbackDeadline
+        self.onPasswordChanged = onPasswordChanged
+    }
 
     private var validHostname: Bool {
         let labels = hostname.split(separator: ".", omittingEmptySubsequences: false)
@@ -81,6 +95,19 @@ struct SystemSettingsView: View {
                     }
                 }.padding(.vertical, 4)
             }
+            GroupBox("Account Password (\(username))") {
+                VStack(alignment: .leading, spacing: 10) {
+                    SecureField("New password", text: $newPassword).textFieldStyle(.roundedBorder)
+                    SecureField("Confirm password", text: $confirmPassword).textFieldStyle(.roundedBorder)
+                    Text("Updates the router account password immediately and updates the saved Keychain credential.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button("Change Password…") { showPasswordConfirmation = true }
+                            .disabled(loading || newPassword.isEmpty || newPassword != confirmPassword)
+                    }
+                }.padding(.vertical, 4)
+            }
         }
         .task { await load() }
         .onChange(of: rollbackDeadline) { deadline in
@@ -103,6 +130,12 @@ struct SystemSettingsView: View {
             Button("Apply") { Task { await apply() } }
         } message: {
             Text("The change will be rolled back automatically after 90 seconds unless you confirm it.")
+        }
+        .alert("Change password?", isPresented: $showPasswordConfirmation) {
+            Button("Cancel", role: .cancel) { }
+            Button("Change Password", role: .destructive) { Task { await updatePassword() } }
+        } message: {
+            Text("Set a new password for \(username) on the router? This takes effect immediately.")
         }
     }
 
@@ -159,6 +192,23 @@ struct SystemSettingsView: View {
             await loadTime()
             notice = "Time synchronization requested."
         } catch { timeError = error.localizedDescription }
+    }
+
+    private func updatePassword() async {
+        loading = true
+        defer { loading = false }
+        error = nil
+        notice = nil
+        do {
+            let passwordToSave = newPassword
+            try await client.setRouterPassword(token: token, username: username, password: passwordToSave)
+            onPasswordChanged(passwordToSave)
+            newPassword = ""
+            confirmPassword = ""
+            notice = "Password updated."
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private func apply() async {

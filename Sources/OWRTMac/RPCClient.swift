@@ -391,9 +391,9 @@ enum RPCError: LocalizedError {
 }
 
 struct RPCClient {
-    private let endpoint: URL
-    private let baseURL: URL
-    private let session: URLSession
+    let endpoint: URL
+    let baseURL: URL
+    let session: URLSession
 
     init(address: String, session: URLSession = .shared) throws {
         guard let components = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -827,7 +827,7 @@ struct RPCClient {
         return SystemSettings(section: section.key, hostname: hostname, zoneName: section.value["zonename"] as? String)
     }
 
-    private func ensureNoStagedChanges(token: String) async throws {
+    func ensureNoStagedChanges(token: String) async throws {
         let existing = try await call(token: token, object: "uci", method: "changes")
         guard let changes = existing["changes"] as? [String: Any] else { throw RPCError.invalidResponse }
         guard changes.isEmpty else { throw RPCError.server("There are already staged configuration changes in this session. Review them before making another change.") }
@@ -916,7 +916,7 @@ struct RPCClient {
         _ = try await call(token: token, object: "uci", method: "rollback")
     }
 
-    private func cgiRequest(token: String, endpoint: String, field: String, value: String, expectedMIMEType: String? = nil, timeout: TimeInterval = 60) async throws -> Data {
+    func cgiRequest(token: String, endpoint: String, field: String, value: String, expectedMIMEType: String? = nil, timeout: TimeInterval = 60) async throws -> Data {
         var fields = URLComponents()
         fields.queryItems = [URLQueryItem(name: "sessionid", value: token), URLQueryItem(name: field, value: value)]
         var request = URLRequest(url: baseURL.appendingPathComponent("cgi-bin/\(endpoint)"))
@@ -1424,7 +1424,7 @@ struct RPCClient {
         try await runInitAction(token: token, name: script.name, action: action)
     }
 
-    private func call(token: String, object: String, method: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
+    func call(token: String, object: String, method: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

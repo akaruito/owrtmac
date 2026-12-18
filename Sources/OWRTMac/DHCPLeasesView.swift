@@ -17,6 +17,8 @@ struct DHCPLeasesView: View {
     @State private var showStatic = false
     @State private var showNewLease = false
     @State private var editingLease: StaticLease?
+    @State private var notice: String?
+    @State private var wakeTargetMAC: String?
 
     private var filtered: [DHCPLease] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,6 +49,7 @@ struct DHCPLeasesView: View {
             }.pickerStyle(.segmented).labelsHidden().disabled(loading)
             TextField("Search by hostname, address or identifier", text: $query).textFieldStyle(.roundedBorder)
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if let notice { Text(notice).foregroundStyle(.secondary) }
             if showStatic {
                 let matches = staticLeases.filter { lease in
                     query.isEmpty || ([lease.hostname, lease.ip, lease.duid].compactMap { $0 } + lease.macs)
@@ -62,6 +65,9 @@ struct DHCPLeasesView: View {
                             Label(lease.hostname.flatMap { $0.isEmpty ? nil : $0 } ?? "Unnamed reservation", systemImage: "pin")
                                 .font(.headline)
                             Spacer()
+                            if let mac = lease.macs.first {
+                                Button("Wake…") { wakeTargetMAC = mac }.disabled(loading)
+                            }
                             if lease.macs.count == 1, lease.ip != nil {
                                 Button("Edit…") { editingLease = lease }.disabled(loading || deadline != nil)
                             }
@@ -86,6 +92,9 @@ struct DHCPLeasesView: View {
                             .font(.headline)
                         Spacer()
                         Text(lease.isIPv6 ? "IPv6" : "IPv4").font(.caption).foregroundStyle(.secondary)
+                        if !lease.isIPv6, let mac = lease.identifier {
+                            Button("Wake…") { wakeTargetMAC = mac }.disabled(loading)
+                        }
                         if !lease.isIPv6, lease.identifier != nil, lease.addresses.count == 1, lease.expiry != .expired {
                             Button("Make Static…") { pendingLease = lease }.disabled(loading || deadline != nil)
                         }
@@ -119,6 +128,19 @@ struct DHCPLeasesView: View {
                   message: Text("Reserve \(lease.addresses.first ?? "") for \(lease.identifier ?? ""). Confirm the change within 90 seconds or the router will roll it back."),
                   primaryButton: .default(Text("Apply")) { Task { await makeStatic(lease) } },
                   secondaryButton: .cancel())
+        }
+        .alert("Wake on LAN", isPresented: Binding(get: { wakeTargetMAC != nil }, set: { if !$0 { wakeTargetMAC = nil } })) {
+            Button("Send from Router") {
+                if let mac = wakeTargetMAC { Task { await sendWakeFromRouter(mac) } }
+                wakeTargetMAC = nil
+            }
+            Button("Broadcast from Mac") {
+                if let mac = wakeTargetMAC { sendWakeFromMac(mac) }
+                wakeTargetMAC = nil
+            }
+            Button("Cancel", role: .cancel) { wakeTargetMAC = nil }
+        } message: {
+            Text("Send a Wake-on-LAN magic packet to \(wakeTargetMAC ?? "")?")
         }
     }
 
@@ -162,6 +184,28 @@ struct DHCPLeasesView: View {
         case .unknown: "Unknown"
         case .seconds(let value):
             Duration.seconds(value).formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated))
+        }
+    }
+
+    private func sendWakeFromRouter(_ mac: String) async {
+        loading = true
+        defer { loading = false }
+        error = nil
+        do {
+            try await client.wakeOnLANViaRouter(token: token, mac: mac)
+            notice = "Wake-on-LAN packet sent from router to \(mac)."
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func sendWakeFromMac(_ mac: String) {
+        error = nil
+        do {
+            try WakeOnLAN.sendLocalBroadcast(mac: mac)
+            notice = "Wake-on-LAN broadcast sent from this Mac to \(mac)."
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 

@@ -6,6 +6,7 @@ struct PackagesView: View {
     let hasPendingChange: Bool
     @State private var packages: [InstalledPackage] = []
     @State private var availablePackages: [InstalledPackage]?
+    @State private var upgradablePackages: [UpgradablePackage]?
     @State private var display: PackageDisplay = .installed
     @State private var loading = false
     @State private var loaded = false
@@ -25,6 +26,7 @@ struct PackagesView: View {
     private enum PackageDisplay: String, CaseIterable {
         case installed = "Installed"
         case available = "Available"
+        case upgradable = "Upgradable"
     }
 
     private var displayed: [InstalledPackage] {
@@ -34,6 +36,15 @@ struct PackagesView: View {
     private var filtered: [InstalledPackage] {
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return displayed.filter { value.isEmpty || $0.name.localizedCaseInsensitiveContains(value) || $0.version.localizedCaseInsensitiveContains(value) }
+    }
+
+    private var filteredUpgradable: [UpgradablePackage] {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (upgradablePackages ?? []).filter {
+            value.isEmpty || $0.name.localizedCaseInsensitiveContains(value) ||
+            $0.currentVersion.localizedCaseInsensitiveContains(value) ||
+            $0.newVersion.localizedCaseInsensitiveContains(value)
+        }
     }
 
     var body: some View {
@@ -70,6 +81,33 @@ struct PackagesView: View {
             }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             if let notice { Text(notice).foregroundStyle(.secondary).textSelection(.enabled) }
+            if display == .upgradable {
+                if let upgradablePackages {
+                    Text("\(filteredUpgradable.count) of \(upgradablePackages.count) upgradable packages")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if filteredUpgradable.isEmpty {
+                        Text(upgradablePackages.isEmpty ? "All packages are up to date." : "No matching upgradable packages.")
+                            .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(24)
+                    }
+                    LazyVStack(spacing: 0) {
+                        ForEach(filteredUpgradable) { package in
+                            HStack {
+                                Text(package.name).textSelection(.enabled)
+                                Spacer()
+                                Text("\(package.currentVersion) → \(package.newVersion)")
+                                    .foregroundStyle(.secondary).textSelection(.enabled)
+                                if backend == .packageManager {
+                                    Button("Upgrade…") {
+                                        pending = PendingPackageAction(action: .upgrade, name: package.name)
+                                    }.disabled(loading || hasPendingChange)
+                                }
+                            }
+                            .padding(.vertical, 8)
+                            Divider()
+                        }
+                    }
+                }
+            } else {
             if display == .installed ? loaded : availablePackages != nil {
                 Text("\(filtered.count) of \(displayed.count) packages").font(.caption).foregroundStyle(.secondary)
                 if filtered.isEmpty {
@@ -101,10 +139,12 @@ struct PackagesView: View {
                     Divider()
                 }
             }
+            }
         }
         .task { await load() }
         .onChange(of: display) { value in
             if value == .available && availablePackages == nil { Task { await loadAvailable() } }
+            if value == .upgradable && upgradablePackages == nil { Task { await loadUpgradable() } }
         }
         .alert(item: $pending) { operation in
             let verb = operation.action == .install ? "Install" : operation.action == .remove ? "Remove" : operation.action == .upgrade ? "Upgrade" : "Update"
@@ -129,6 +169,17 @@ struct PackagesView: View {
     private func refresh() async {
         await load()
         if display == .available { await loadAvailable() }
+        if display == .upgradable { await loadUpgradable() }
+    }
+
+    private func loadUpgradable() async {
+        guard let backend else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            upgradablePackages = try await client.upgradablePackages(token: token, backend: backend)
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 
     private func loadAvailable() async {
