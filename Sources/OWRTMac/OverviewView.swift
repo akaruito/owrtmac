@@ -84,17 +84,10 @@ struct OverviewView: View {
             .disabled(loading)
         }
         .padding(18)
-        .background(
-            LinearGradient(
-                colors: [Color.accentColor.opacity(0.08), Color.primary.opacity(0.03)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 14)
-        )
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
         )
     }
 
